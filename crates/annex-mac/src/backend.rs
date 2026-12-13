@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,18 @@ type PixelBuffer = SendBox<CFRetained<CVPixelBuffer>>;
 /// jitter at the stream's own rate never delays anything (12 ms at 60 fps).
 fn min_gap(fps: u32) -> Duration {
     Duration::from_secs_f64(0.72 / fps.max(1) as f64)
+}
+
+/// The gap for sending at most `cap` frames a second from a display running
+/// at `fps`. Below the display's rate frames arrive a whole display interval
+/// apart, so the gap sits just under the capped interval (60 → 30 sends
+/// every other frame) instead of 72 % of it.
+fn capped_gap(fps: u32, cap: u32) -> Duration {
+    if cap >= fps {
+        min_gap(fps)
+    } else {
+        Duration::from_secs_f64(0.95 / cap.max(1) as f64)
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +94,8 @@ struct Pipe {
 struct Shared {
     width: u32,
     height: u32,
-    min_gap: Duration,
+    /// Frames closer together than this wait (see [`capped_gap`]), in ns.
+    min_gap_ns: AtomicU64,
     packer: Arc<Packer>,
     pipe: Mutex<Arc<Pipe>>,
     /// Last captured picture, so a keyframe can be sent while the screen is
@@ -101,7 +114,8 @@ impl Shared {
     fn on_capture(self: &Arc<Self>, src: &CVPixelBuffer, captured: Instant) {
         let now = Instant::now();
         let mut pace = self.pace.lock().unwrap();
-        let wait = pace.last.map(|t| (t + self.min_gap).saturating_duration_since(now)).unwrap_or_default();
+        let gap = Duration::from_nanos(self.min_gap_ns.load(Ordering::Relaxed));
+        let wait = pace.last.map(|t| (t + gap).saturating_duration_since(now)).unwrap_or_default();
         if !wait.is_zero() {
             pace.held = Some((SendBox(unsafe { CFRetained::retain(NonNull::from(src)) }), captured));
             if !pace.armed {
@@ -306,7 +320,7 @@ impl MacBackend {
         let shared = Arc::new(Shared {
             width: req.width,
             height: req.height,
-            min_gap: min_gap(req.fps),
+            min_gap_ns: AtomicU64::new(min_gap(req.fps).as_nanos() as u64),
             packer: self.packer.clone(),
             pipe: Mutex::new(pipe),
             last: Mutex::new(None),
@@ -509,6 +523,22 @@ impl Backend for MacBackend {
 
     fn thermal_serious(&mut self) -> bool {
         crate::sys::thermal_serious()
+    }
+
+    fn set_frame_cap(&mut self, stream_id: u8, fps: u32) {
+        if let Some(s) = self.streams.get(&stream_id) {
+            let gap = capped_gap(s.req.fps, fps);
+            tracing::info!(stream = stream_id, display_fps = s.req.fps, cap = fps.min(s.req.fps), "frame rate cap");
+            s.shared.min_gap_ns.store(gap.as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn gpu_busy_percent(&mut self) -> Option<u8> {
+        crate::sys::gpu_busy_percent()
+    }
+
+    fn power_saving(&mut self) -> bool {
+        crate::sys::power_saving()
     }
 
     fn set_client_cursor(&mut self, on: bool, sink: Option<CursorSink>) {

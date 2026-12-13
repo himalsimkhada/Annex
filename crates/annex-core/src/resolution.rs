@@ -17,41 +17,36 @@ pub const MAX_DIM: u32 = 8192;
 /// the panel.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ResolutionPref {
-    /// At most 1080 lines.
+    /// The panel's own size, within the encoder limit. "1440p" was a choice
+    /// once; it reads as this.
     #[default]
+    #[serde(rename = "native", alias = "1440p")]
+    Native,
+    /// At most 1080 lines.
     #[serde(rename = "1080p")]
     P1080,
-    /// At most 1440 lines.
-    #[serde(rename = "1440p")]
-    P1440,
-    /// The panel's own size, within the encoder limit.
-    #[serde(rename = "native")]
-    Native,
 }
 
 impl ResolutionPref {
     pub fn as_str(self) -> &'static str {
         match self {
-            ResolutionPref::P1080 => "1080p",
-            ResolutionPref::P1440 => "1440p",
             ResolutionPref::Native => "native",
+            ResolutionPref::P1080 => "1080p",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "native" | "1440p" => Some(ResolutionPref::Native),
             "1080p" => Some(ResolutionPref::P1080),
-            "1440p" => Some(ResolutionPref::P1440),
-            "native" => Some(ResolutionPref::Native),
             _ => None,
         }
     }
 
     fn max_h(self, native_h: u32) -> u32 {
         match self {
-            ResolutionPref::P1080 => 1080,
-            ResolutionPref::P1440 => 1440,
             ResolutionPref::Native => native_h,
+            ResolutionPref::P1080 => 1080,
         }
     }
 }
@@ -74,7 +69,7 @@ fn floor_to_even(v: f64) -> u32 {
 /// assert_eq!(stream_size(3440, 1440), (2580, 1080));
 /// ```
 pub fn stream_size(native_w: u32, native_h: u32) -> (u32, u32) {
-    stream_size_for(native_w, native_h, ResolutionPref::default())
+    stream_size_for(native_w, native_h, ResolutionPref::P1080)
 }
 
 /// Stream size for a panel at the picked resolution: the panel's aspect,
@@ -147,11 +142,10 @@ mod tests {
     fn picked_resolutions() {
         use ResolutionPref::*;
         // Never above the panel.
-        assert_eq!(stream_size_for(1920, 1080, P1440), (1920, 1080));
+        assert_eq!(stream_size_for(1920, 1080, P1080), (1920, 1080));
         assert_eq!(stream_size_for(1920, 1080, Native), (1920, 1080));
-        assert_eq!(stream_size_for(2560, 1440, P1440), (2560, 1440));
+        assert_eq!(stream_size_for(2560, 1440, P1080), (1920, 1080));
         assert_eq!(stream_size_for(2560, 1440, Native), (2560, 1440));
-        assert_eq!(stream_size_for(3840, 2160, P1440), (2560, 1440));
         assert_eq!(stream_size_for(3840, 2160, Native), (3840, 2160));
         // Too big for HEVC Level 5.1: scaled down, aspect kept.
         let (w, h) = stream_size_for(5120, 2880, Native);
@@ -164,9 +158,11 @@ mod tests {
         assert!(sharp_eligible(1440, 2560));
         assert!(!sharp_eligible(2560, 2160));
         assert!(!sharp_eligible(3840, 2160));
-        for p in [P1080, P1440, Native] {
+        for p in [P1080, Native] {
             assert_eq!(ResolutionPref::parse(p.as_str()), Some(p));
         }
+        assert_eq!(ResolutionPref::default(), Native);
+        assert_eq!(ResolutionPref::parse("1440p"), Some(Native));
     }
 
     #[test]

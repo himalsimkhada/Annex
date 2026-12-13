@@ -7,26 +7,43 @@ use crate::resolution::sharp_eligible;
 /// Default bitrates at 1080p (spec 4.4).
 pub const SHARP_KBPS_1080P: u32 = 80_000;
 pub const FAST_KBPS_1080P: u32 = 40_000;
-pub const MIN_KBPS: u32 = 15_000;
-pub const MAX_KBPS: u32 = 150_000;
+/// Bitrates a user can pick are 20–100 Mbit/s: a typical Wi-Fi link carries
+/// 60–90 cleanly, and HEVC at 1440p looks right well below 100.
+pub const MIN_KBPS: u32 = 20_000;
+pub const MAX_KBPS: u32 = 100_000;
 
-/// Frame rates a monitor can be set to.
-pub const FPS_CHOICES: [u32; 4] = [30, 60, 90, 120];
+/// Frame rate setting meaning "automatic": 60, lowered to 30 while the Mac
+/// or the PC can't keep up.
+pub const AUTO_FPS: u32 = 0;
+/// Fixed frame rates a monitor can be set to.
+pub const FPS_CHOICES: [u32; 3] = [30, 60, 90];
+/// What a monitor is set to until the user picks.
+pub const DEFAULT_FPS_PREF: u32 = AUTO_FPS;
+/// The rate bitrates are sized for, and what Auto aims for.
 pub const DEFAULT_FPS: u32 = 60;
-/// Sharp encodes twice the pixels; above this it can't keep up, so faster
-/// displays run as Fast.
-pub const SHARP_MAX_FPS: u32 = 90;
+/// The lowest Auto (or overload protection) goes.
+pub const MIN_FPS: u32 = 30;
 
-/// The frame rate a monitor runs at: the picked one, but never more than the
-/// PC monitor refreshes (`refresh_mhz` 0 means unknown).
+pub fn valid_fps_pref(f: u32) -> bool {
+    f == AUTO_FPS || FPS_CHOICES.contains(&f)
+}
+
+/// The frame rate a monitor's virtual display runs at: the picked one (60
+/// for Auto), but never more than the PC monitor refreshes (`refresh_mhz` 0
+/// means unknown).
 pub fn effective_fps(picked: u32, refresh_mhz: u32) -> u32 {
     let picked = if FPS_CHOICES.contains(&picked) { picked } else { DEFAULT_FPS };
     if refresh_mhz == 0 {
         return picked;
     }
-    // 59.94 Hz counts as 60, 119.88 as 120.
+    // 59.94 Hz counts as 60.
     let hz = (refresh_mhz + 500) / 1000;
     FPS_CHOICES.iter().copied().filter(|f| *f <= picked && *f <= hz).max().unwrap_or(FPS_CHOICES[0])
+}
+
+/// One step down from `fps` when the stream can't keep up: 90 → 60 → 30.
+pub fn lower_fps(fps: u32) -> u32 {
+    FPS_CHOICES.iter().copied().filter(|f| *f < fps).max().unwrap_or(MIN_FPS)
 }
 
 /// Encoder throughput available for all streams, in encoded megapixels per
@@ -115,14 +132,12 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     let mut out: Vec<ModeAssignment> = Vec::with_capacity(order.len());
     let mut first_auto_done = false;
     for m in &order {
-        let size_ok = sharp_eligible(m.stream_w, m.stream_h);
-        let eligible = size_ok && m.fps <= SHARP_MAX_FPS;
+        // The only hard limit: the doubled Sharp frame must fit HEVC. Frame
+        // rate never decides it; a Sharp pick that can't keep up gets a
+        // warning instead (and overload protection, in the engine).
+        let eligible = sharp_eligible(m.stream_w, m.stream_h);
         let (mode, warning) = match m.pinned {
             Some(VideoMode::Fast) => (VideoMode::Fast, None),
-            Some(VideoMode::Sharp) if size_ok && !eligible => (
-                VideoMode::Fast,
-                Some(format!("Sharp runs at up to {SHARP_MAX_FPS} fps; this display is set to {}", m.fps)),
-            ),
             Some(VideoMode::Sharp) if !eligible => (
                 VideoMode::Fast,
                 Some(format!("Sharp needs a picture of 2560 wide or less within the HEVC limit (this display is {}x{})", m.stream_w, m.stream_h)),
@@ -212,27 +227,27 @@ mod tests {
 
     #[test]
     fn frame_rates() {
-        assert_eq!(effective_fps(120, 165_000), 120);
-        assert_eq!(effective_fps(120, 60_000), 60);
-        assert_eq!(effective_fps(120, 59_940), 60);
+        assert_eq!(effective_fps(90, 165_000), 90);
+        assert_eq!(effective_fps(90, 60_000), 60);
+        assert_eq!(effective_fps(90, 59_940), 60);
         assert_eq!(effective_fps(90, 75_000), 60);
         assert_eq!(effective_fps(30, 144_000), 30);
-        assert_eq!(effective_fps(45, 144_000), 60);
-        assert_eq!(effective_fps(120, 0), 120);
+        assert_eq!(effective_fps(AUTO_FPS, 144_000), 60);
+        assert_eq!(effective_fps(120, 144_000), 60, "120 is gone: reads as Auto");
+        assert_eq!(effective_fps(90, 0), 90);
+        assert_eq!((lower_fps(90), lower_fps(60), lower_fps(30)), (60, 30, 30));
+        assert!(valid_fps_pref(AUTO_FPS) && valid_fps_pref(90) && !valid_fps_pref(120));
         // 60 fps keeps today's bitrates; 30 needs less.
         assert_eq!(default_bitrate_kbps(1920, 1080, VideoMode::Sharp, 60), 80_000);
         assert_eq!(default_bitrate_kbps(1920, 1080, VideoMode::Fast, 30), 28_284);
-        // Sharp stops at 90 fps.
-        let mut m = mon(1, 1920, 0, None);
-        m.fps = 120;
-        let a = assign_modes(&[m.clone()], &EncoderBudget::single_engine());
-        assert_eq!(a[0].mode, VideoMode::Fast);
-        m.pinned = Some(VideoMode::Sharp);
-        let a = assign_modes(&[m.clone()], &EncoderBudget::single_engine());
-        assert_eq!(a[0].mode, VideoMode::Fast);
-        assert!(a[0].warning.is_some());
+        // A Sharp pick is kept at any frame rate.
+        let mut m = mon(1, 2560, 0, Some(VideoMode::Sharp));
+        m.stream_h = 1440;
         m.fps = 90;
         let a = assign_modes(&[m], &EncoderBudget::single_engine());
         assert_eq!(a[0].mode, VideoMode::Sharp);
+        // Bitrates stay within what can be picked.
+        assert_eq!(default_bitrate_kbps(2560, 1440, VideoMode::Sharp, 90), MAX_KBPS);
+        assert_eq!(default_bitrate_kbps(640, 360, VideoMode::Fast, 30), MIN_KBPS);
     }
 }

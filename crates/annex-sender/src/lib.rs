@@ -7,6 +7,7 @@
 //! the test sender plays files.
 
 mod engine;
+mod relief;
 mod sink;
 mod transport;
 
@@ -69,6 +70,20 @@ pub trait Backend: Send + 'static {
 
     /// The OS reports serious or critical heat.
     fn thermal_serious(&mut self) -> bool {
+        false
+    }
+
+    /// Sends at most `fps` frames a second on a running stream, without
+    /// restarting it (`fps` at or above the stream's own rate lifts the cap).
+    fn set_frame_cap(&mut self, _stream_id: u8, _fps: u32) {}
+
+    /// How busy the GPU is, in percent, if the OS says.
+    fn gpu_busy_percent(&mut self) -> Option<u8> {
+        None
+    }
+
+    /// On battery or in a low power mode.
+    fn power_saving(&mut self) -> bool {
         false
     }
 

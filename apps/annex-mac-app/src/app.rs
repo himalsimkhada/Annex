@@ -48,16 +48,16 @@ struct MonitorView {
     mirror_match: bool,
     /// Bitrate picked by the user in Mbit/s; `None` is automatic.
     bitrate_mbps: Option<u32>,
-    /// "1080p", "1440p" or "native".
+    /// "native" or "1080p".
     resolution: &'static str,
     hidpi: bool,
     /// The resolution or HiDPI setting is being tried and isn't kept yet.
     trying: bool,
     /// What each resolution choice gives on this monitor.
     sizes: Vec<SizeView>,
-    /// Frame rate picked.
+    /// Frame rate picked, 0 for Auto.
     fps: u32,
-    /// What it runs at given the PC monitor's refresh.
+    /// What its display runs at given the PC monitor's refresh.
     fps_effective: u32,
 }
 
@@ -85,6 +85,15 @@ struct StreamView {
     fps_sent: f32,
     fps_presented: f32,
     fps_target: u32,
+    /// The rate it sends now (Auto or overload protection may hold it lower).
+    fps_now: u32,
+    /// What Annex lowered and why.
+    lowered: Vec<String>,
+    lowered_pick: bool,
+    lowered_1080: bool,
+    /// One-click fixes while it can't keep up with what the user picked.
+    suggest_fast: bool,
+    suggest_fps: Option<u32>,
     encoder_behind: bool,
     /// Stages, ms: capture → pack → encode on the Mac, then the PC's.
     /// Missing PC numbers are `None`.
@@ -131,8 +140,13 @@ struct View {
     ports: Option<String>,
     mac_name: String,
     log_path: String,
-    /// The Mac is hot, so Sharp displays run as Fast.
+    /// The Mac is hot; overload protection is lowering pictures.
     hot: bool,
+    /// On battery or Low Power Mode: Auto displays use Fast.
+    power_saving: bool,
+    gpu_percent: Option<u8>,
+    /// What the link carried when it started losing packets, Mbit/s.
+    link_limit_mbps: Option<f32>,
     /// A recent safety change Annex made on its own.
     alert: Option<String>,
     /// "Wi-Fi (en0)", "Ethernet (en7)"… while connected.
@@ -200,7 +214,7 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 trying: s.trying.contains(&m.id),
                 fps: s.pictures.get(&m.id).copied().unwrap_or_default().fps,
                 fps_effective: effective_fps(s.pictures.get(&m.id).copied().unwrap_or_default().fps, m.refresh_mhz),
-                sizes: [ResolutionPref::P1080, ResolutionPref::P1440, ResolutionPref::Native]
+                sizes: [ResolutionPref::Native, ResolutionPref::P1080]
                     .into_iter()
                     .map(|p| {
                         let (width, height) = stream_size_for(m.native_w, m.native_h, p);
@@ -227,6 +241,12 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 fps_sent: t.fps_sent,
                 fps_presented: t.fps_presented,
                 fps_target: t.fps_target,
+                fps_now: t.fps_now,
+                lowered: t.lowered.clone(),
+                lowered_pick: t.lowered_pick,
+                lowered_1080: t.lowered_1080,
+                suggest_fast: t.suggest_fast,
+                suggest_fps: t.suggest_fps,
                 encoder_behind: t.encoder_behind,
                 capture_ms: t.capture_ms,
                 pack_ms: t.pack_ms,
@@ -262,6 +282,9 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
         mac_name: annex_mac::host_name(),
         log_path: annex_mac::log_dir().join("annex.log").display().to_string(),
         hot: s.hot,
+        power_saving: s.power_saving,
+        gpu_percent: s.gpu_percent,
+        link_limit_mbps: s.link_limit_kbps.map(|k| k as f32 / 1000.0),
         link: s.link.clone(),
         rtt_ms: s.rtt_ms,
         alert: s.alert.filter(|_| s.alert_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))),
@@ -322,11 +345,19 @@ fn set_picture(
         None => None,
     };
     if let Some(f) = fps
-        && !annex_core::modes::FPS_CHOICES.contains(&f)
+        && !annex_core::modes::valid_fps_pref(f)
     {
         return Err(format!("unsupported frame rate {f}"));
     }
     state.engine.set_picture(id, resolution, hidpi, fps);
+    Ok(())
+}
+
+/// Brings back native resolution after overload protection lowered it.
+#[tauri::command]
+fn restore_resolution(state: State<AppState>, id: String) -> Result<(), String> {
+    let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
+    state.engine.restore_resolution(id);
     Ok(())
 }
 
@@ -584,6 +615,7 @@ pub fn run() {
             set_mirror_match,
             set_bitrate,
             set_picture,
+            restore_resolution,
             set_client_cursor,
             set_autostart,
             request_screen_recording,

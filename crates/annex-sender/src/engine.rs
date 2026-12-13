@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use annex_core::abr::AbrController;
 use annex_core::config::{self, PictureSetting, SenderConfig};
-use annex_core::modes::{EncoderBudget, FPS_CHOICES, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes, effective_fps};
+use annex_core::modes::{AUTO_FPS, EncoderBudget, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes, effective_fps, valid_fps_pref};
 use annex_core::resolution::{ResolutionPref, fit_within, stream_size_for};
 use annex_core::stats::us_since;
 use annex_proto::control::{
@@ -29,6 +29,7 @@ use annex_proto::{APP_VERSION, DEFAULT_VIDEO_PORT, MAX_STREAMS, PROTO_VERSION, n
 use crossbeam_channel::{Receiver, Sender, bounded, select, tick, unbounded};
 use serde::Serialize;
 
+use crate::relief::{Ctx as ReliefCtx, LAG_SECS, OVERLOAD_LAG_SECS, Relief, Step};
 use crate::sink::{CursorEvent, CursorSink, FrameSink, SinkShared, StreamMeters};
 use crate::transport::{self, FecTable, SendMeters, Transport, TransportCmd};
 use crate::{Backend, StreamRequest};
@@ -38,9 +39,9 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// Virtual displays survive a dropped connection this long (spec 3.4).
 const GRACE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Sharp is lowered to Fast after this many seconds in a row of the encoder
-/// not keeping up: frames skipped while busy, or encodes longer than two
-/// frame intervals (a queue builds). A long but pipelined encode alone is fine.
+/// The encoder isn't keeping up when it skips frames while busy, or encodes
+/// take longer than two frame intervals (a queue builds). A long but
+/// pipelined encode alone is fine.
 fn slow_encode_ms(fps: u32) -> f64 {
     2000.0 / fps.max(1) as f64
 }
@@ -51,8 +52,15 @@ const MAX_SHAPES: usize = 32;
 const TRIAL_OK_SECS: u32 = 10;
 /// ... and dropped for the last one that worked if that hasn't happened by then.
 const TRIAL_TIMEOUT: Duration = Duration::from_secs(40);
-/// How long the Mac must stay below "serious" heat before Sharp comes back.
+/// How long the Mac must stay below "serious" heat before it counts as cool.
 const COOL_SECS: u32 = 60;
+/// GPU this busy for [`GPU_BUSY_SECS`] seconds counts as overload.
+const GPU_BUSY_PERCENT: u8 = 95;
+const GPU_BUSY_SECS: u32 = 5;
+/// Below this the GPU counts as fine again.
+const GPU_OK_PERCENT: u8 = 85;
+/// A link limit learned this long ago no longer says much.
+const LINK_LIMIT_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub struct EngineOptions {
     pub config_path: PathBuf,
@@ -113,8 +121,22 @@ pub struct StreamStatus {
     pub fec_percent: u8,
     pub fps_sent: f32,
     pub fps_presented: f32,
-    /// The frame rate the stream runs at.
+    /// The frame rate the stream's display runs at.
     pub fps_target: u32,
+    /// The frame rate it sends now: lower while Auto or overload
+    /// protection holds it down.
+    pub fps_now: u32,
+    /// What Annex lowered on this monitor and why ("30 fps: the Mac's
+    /// encoder can't keep up"). Empty when it runs as set.
+    pub lowered: Vec<String>,
+    /// One of `lowered` overrides something the user picked.
+    pub lowered_pick: bool,
+    /// Native resolution was lowered to 1080p; comes back with a click.
+    pub lowered_1080: bool,
+    /// The stream can't keep up with what the user picked; these would help
+    /// (shown as one-click buttons). Annex only applies them itself on overload.
+    pub suggest_fast: bool,
+    pub suggest_fps: Option<u32>,
     /// Sender stages, ms (per-second means).
     pub capture_ms: f32,
     pub pack_ms: f32,
@@ -153,8 +175,15 @@ pub struct Status {
     pub pictures: BTreeMap<u64, PictureSetting>,
     /// Monitors trying a picture setting that hasn't shown on the PC yet.
     pub trying: Vec<u64>,
-    /// The Mac reports serious heat; Sharp displays run as Fast.
+    /// The Mac reports serious heat; overload protection is lowering pictures.
     pub hot: bool,
+    /// On battery or Low Power Mode: Auto displays save power.
+    pub power_saving: bool,
+    /// How busy the Mac's GPU is, percent.
+    pub gpu_percent: Option<u8>,
+    /// What the link to the PC carried when it started losing packets
+    /// (all streams together), kbit/s. New streams start below it.
+    pub link_limit_kbps: Option<u32>,
     /// A safety change Annex made on its own (a setting undone, heat), and when.
     pub alert: Option<String>,
     #[serde(skip)]
@@ -192,6 +221,9 @@ impl Default for Status {
             pictures: BTreeMap::new(),
             trying: Vec::new(),
             hot: false,
+            power_saving: false,
+            gpu_percent: None,
+            link_limit_kbps: None,
             alert: None,
             alert_at: None,
             link: None,
@@ -213,6 +245,7 @@ enum Cmd {
     SetMirrorMatch { monitor_id: u64, on: bool },
     SetBitrate { monitor_id: u64, kbps: Option<u32> },
     SetPicture { monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>, fps: Option<u32> },
+    RestoreResolution { monitor_id: u64 },
     Shutdown(Sender<()>),
 }
 
@@ -277,7 +310,7 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::SetMirrorMatch { monitor_id, on });
     }
 
-    /// Bitrate for a monitor in kbit/s, clamped to 15–150 Mbit/s, or `None`
+    /// Bitrate for a monitor in kbit/s, clamped to 20–100 Mbit/s, or `None`
     /// for automatic. It is where the stream starts and the most adaptive
     /// bitrate raises it to; loss still lowers it.
     pub fn set_bitrate(&self, monitor_id: u64, kbps: Option<u32>) {
@@ -288,9 +321,14 @@ impl EngineHandle {
     /// worked before is tried: if the PC doesn't show its picture within
     /// [`TRIAL_TIMEOUT`], or Annex stops meanwhile, the monitor goes back to
     /// the last setting that worked.
-    /// `fps` must be one of [`FPS_CHOICES`]; others are ignored.
+    /// `fps` is 0 for Auto or one of the fixed choices; others are ignored.
     pub fn set_picture(&self, monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>, fps: Option<u32>) {
         let _ = self.cmd.send(Cmd::SetPicture { monitor_id, resolution, hidpi, fps });
+    }
+
+    /// Brings back native resolution after overload protection lowered it.
+    pub fn restore_resolution(&self, monitor_id: u64) {
+        let _ = self.cmd.send(Cmd::RestoreResolution { monitor_id });
     }
 
     /// Tells the PC goodbye and unplugs every display. Blocks up to a second.
@@ -326,10 +364,13 @@ struct Stream {
     encode_ms: f32,
     /// Seconds in a row the encoder skipped frames (any mode).
     behind_secs: u32,
+    /// Seconds in a row the Mac or the PC didn't keep up.
+    lag_secs: u32,
+    /// What the lag is ("the Mac's encoder can't keep up"), while lagging.
+    lag_why: Option<&'static str>,
     capture_ms: f32,
     pack_ms: f32,
     send_kbps: u32,
-    slow_secs: u32,
     cursor_seq: u32,
     /// The PC has shown a frame since the stream (re)started.
     shown: bool,
@@ -365,7 +406,8 @@ pub struct Engine<B: Backend> {
     monitors: Vec<MonitorInfo>,
     mac_displays: Vec<MacDisplay>,
     streams: BTreeMap<u64, Stream>,
-    force_fast: HashSet<u64>,
+    /// What overload protection lowered, per monitor.
+    relief: HashMap<u64, Relief>,
     /// Monitors trying a new picture setting: when the trial began and how
     /// many seconds in a row the picture has shown since.
     trials: HashMap<u64, (Instant, u32)>,
@@ -373,6 +415,11 @@ pub struct Engine<B: Backend> {
     start_failed: Vec<(u64, String)>,
     hot: bool,
     cool_secs: u32,
+    power_saving: bool,
+    gpu_percent: Option<u8>,
+    gpu_busy_secs: u32,
+    /// Total send rate when the link last started losing packets.
+    link_limit: Option<(u32, Instant)>,
     /// Recent ping round trips, µs.
     rtts: VecDeque<u64>,
     /// Seconds since start, for periodic stats in the log.
@@ -442,11 +489,15 @@ impl<B: Backend> Engine<B> {
             monitors: Vec::new(),
             mac_displays: Vec::new(),
             streams: BTreeMap::new(),
-            force_fast: HashSet::new(),
+            relief: HashMap::new(),
             trials: HashMap::new(),
             start_failed: Vec::new(),
             hot: false,
             cool_secs: 0,
+            power_saving: false,
+            gpu_percent: None,
+            gpu_busy_secs: 0,
+            link_limit: None,
             rtts: VecDeque::new(),
             seconds: 0,
             shapes: VecDeque::new(),
@@ -526,6 +577,9 @@ impl<B: Backend> Engine<B> {
         st.pictures = self.monitors.iter().map(|m| (m.id, self.cfg.picture(m.id))).collect();
         st.trying = self.cfg.trying.iter().filter_map(|id| id.parse().ok()).collect();
         st.hot = self.hot;
+        st.power_saving = self.power_saving;
+        st.gpu_percent = self.gpu_percent;
+        st.link_limit_kbps = self.link_limit.filter(|(_, t)| t.elapsed() < LINK_LIMIT_TTL).map(|(k, _)| k);
         st.rtt_ms = (!self.rtts.is_empty()).then(|| self.rtts.iter().sum::<u64>() as f32 / self.rtts.len() as f32 / 1000.0);
         st.grace_until = self.grace_until.filter(|_| self.session.is_none() && !self.streams.is_empty());
         st.peer_addr = self.session.as_ref().and_then(|s| s.socket.peer_addr().ok());
@@ -535,6 +589,14 @@ impl<B: Backend> Engine<B> {
             .iter()
             .map(|(_, s)| {
                 let rx = s.rx.as_ref();
+                let relief = self.relief.get(&s.req.monitor_id);
+                let fps_now = relief.and_then(|r| r.fps_cap()).map_or(s.req.fps, |c| c.min(s.req.fps));
+                let pinned_sharp = self
+                    .monitors
+                    .iter()
+                    .any(|m| m.id == s.req.monitor_id && m.pinned_mode.pinned() == Some(VideoMode::Sharp));
+                let picked_fps = self.cfg.picture(s.req.monitor_id).fps;
+                let lagging = s.lag_secs >= LAG_SECS;
                 let lost = rx.map(|r| r.packets_lost as f32).unwrap_or(0.0);
                 let got = rx.map(|r| r.packets_received as f32).unwrap_or(0.0);
                 StreamStatus {
@@ -551,6 +613,15 @@ impl<B: Backend> Engine<B> {
                     fec_percent: s.abr.fec_percent(),
                     fps_sent: s.fps_sent,
                     fps_target: s.req.fps,
+                    fps_now,
+                    lowered: relief
+                        .map(|r| r.steps().map(|(st, why)| format!("{}: {why}", st.describe())).collect())
+                        .unwrap_or_default(),
+                    lowered_pick: relief.is_some_and(|r| r.steps().any(|(st, _)| st.overrides_user())),
+                    lowered_1080: relief.is_some_and(|r| r.p1080()),
+                    suggest_fast: lagging && pinned_sharp && s.req.mode == VideoMode::Sharp,
+                    suggest_fps: (lagging && picked_fps != AUTO_FPS && fps_now > 30)
+                        .then(|| annex_core::modes::lower_fps(fps_now)),
                     capture_ms: s.capture_ms,
                     pack_ms: s.pack_ms,
                     send_kbps: s.send_kbps,
@@ -612,6 +683,14 @@ impl<B: Backend> Engine<B> {
                 self.note("Forgot the paired PC");
             }
             Cmd::SetMonitorPrefs { monitor_id, enabled, pinned_mode, source } => {
+                if pinned_mode.is_some()
+                    && let Some(r) = self.relief.get_mut(&monitor_id)
+                {
+                    r.clear_user_steps();
+                    if let Some(s) = self.streams.get(&monitor_id) {
+                        self.backend.set_frame_cap(s.stream_id, s.req.fps);
+                    }
+                }
                 self.send(ControlMsg::SetMonitorPrefs { monitor_id, enabled, pinned_mode, source });
             }
             Cmd::SetClientCursor(on) => {
@@ -650,13 +729,32 @@ impl<B: Backend> Engine<B> {
                 if let Some(h) = hidpi {
                     p.hidpi = h;
                 }
-                if let Some(f) = fps.filter(|f| FPS_CHOICES.contains(f)) {
+                if let Some(f) = fps.filter(|f| valid_fps_pref(*f)) {
                     p.fps = f;
                 }
                 if p != before {
+                    // A new pick starts from what was picked, not from what
+                    // overload protection had lowered.
+                    if let Some(r) = self.relief.get_mut(&monitor_id) {
+                        if p.resolution != before.resolution {
+                            r.clear_p1080();
+                        }
+                        if p.fps != before.fps {
+                            r.clear_user_steps();
+                            if let Some(s) = self.streams.get(&monitor_id) {
+                                self.backend.set_frame_cap(s.stream_id, s.req.fps);
+                            }
+                        }
+                    }
                     tracing::info!(monitor = monitor_id, resolution = p.resolution.as_str(), hidpi = p.hidpi, fps = p.fps, "picture setting changed");
                     self.cfg.set_picture(monitor_id, p);
                     self.save_config();
+                    self.reconcile();
+                }
+            }
+            Cmd::RestoreResolution { monitor_id } => {
+                if self.relief.get_mut(&monitor_id).is_some_and(|r| r.clear_p1080()) {
+                    self.note("Native resolution is back");
                     self.reconcile();
                 }
             }
@@ -874,7 +972,7 @@ impl<B: Backend> Engine<B> {
                     let _ = ev.send(Ev::Link { session: id, name: probe(peer.ip()) });
                 });
         }
-        self.force_fast.clear();
+        self.relief.clear();
         self.send(ControlMsg::Hello(Hello {
             proto_version: PROTO_VERSION,
             app_version: APP_VERSION.to_string(),
@@ -960,12 +1058,20 @@ impl<B: Backend> Engine<B> {
     }
 
     fn on_receiver_stats(&mut self, list: Vec<ReceiverStreamStats>) {
+        // What all streams sent last second: if loss strikes now, that's
+        // about what this link carries.
+        let sending: u32 = self.streams.values().map(|s| s.send_kbps).sum();
         for r in list {
             let Some(s) = self.streams.values_mut().find(|s| s.stream_id == r.stream_id) else { continue };
             let total = r.packets_received + r.packets_lost;
             if s.live.load(Ordering::Relaxed) && total > 0 {
                 let loss = r.packets_lost as f64 / total as f64;
+                let before = s.abr.bitrate_kbps();
                 if let Some((kbps, fec)) = s.abr.on_report(loss) {
+                    if kbps < before && sending > 0 {
+                        tracing::info!(kbps = sending, "the link lost packets at this total send rate");
+                        self.link_limit = Some((sending, Instant::now()));
+                    }
                     tracing::info!(stream = s.stream_id, kbps, fec, loss, "bitrate adapted");
                     self.backend.set_bitrate(s.stream_id, kbps);
                     self.fec.set(s.stream_id, fec);
@@ -982,7 +1088,12 @@ impl<B: Backend> Engine<B> {
     /// `matched` collects the Mac displays already matched to a monitor's
     /// shape: a display can take only one shape at a time.
     fn picture_for(&self, m: &MonitorInfo, matched: &mut HashSet<String>) -> Picture {
-        let (w, h) = stream_size_for(m.native_w, m.native_h, self.cfg.picture(m.id).resolution);
+        let res = if self.relief.get(&m.id).is_some_and(|r| r.p1080()) {
+            ResolutionPref::P1080
+        } else {
+            self.cfg.picture(m.id).resolution
+        };
+        let (w, h) = stream_size_for(m.native_w, m.native_h, res);
         if let SourcePref::Mirror { display_uuid } = &m.source {
             if let Some(d) = self.mac_displays.iter().find(|d| &d.uuid == display_uuid) {
                 let source = StreamSource::Mirror { display_uuid: display_uuid.clone() };
@@ -1016,15 +1127,20 @@ impl<B: Backend> Engine<B> {
         let demands: Vec<MonitorDemand> = wanted
             .iter()
             .zip(&pictures)
-            .map(|(m, p)| MonitorDemand {
-                monitor_id: m.id,
-                stream_w: p.width,
-                stream_h: p.height,
-                priority: m.priority,
-                // While the Mac is hot, even a Sharp pin runs as Fast.
-                pinned: m.pinned_mode.pinned().filter(|p| !self.hot || *p == VideoMode::Fast),
-                force_fast: self.hot || self.force_fast.contains(&m.id),
-                fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
+            .map(|(m, p)| {
+                let relief = self.relief.get(&m.id);
+                let pinned = m.pinned_mode.pinned();
+                MonitorDemand {
+                    monitor_id: m.id,
+                    stream_w: p.width,
+                    stream_h: p.height,
+                    priority: m.priority,
+                    // Overload protection may run a Sharp pick as Fast.
+                    pinned: pinned.map(|p| if relief.is_some_and(|r| r.overrides_sharp()) { VideoMode::Fast } else { p }),
+                    // Auto runs as Fast while lowered, and on battery.
+                    force_fast: relief.is_some_and(|r| r.fast()) || (self.power_saving && pinned.is_none()),
+                    fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
+                }
             })
             .collect();
         let assigned = assign_modes(&demands, &self.budget);
@@ -1035,6 +1151,11 @@ impl<B: Backend> Engine<B> {
             self.stop_stream(id);
         }
 
+        // A stream (re)starting goes no higher than its share of what the
+        // link was seen to carry.
+        let link_share = self
+            .link_limit()
+            .map(|(k, _)| (k as f64 * annex_core::abr::CEILING_MARGIN / wanted.len().max(1) as f64) as u32);
         let mut slots_changed = false;
         for (m, p) in wanted.iter().zip(pictures) {
             let Some(a) = assigned.iter().find(|a| a.monitor_id == m.id) else { continue };
@@ -1085,12 +1206,19 @@ impl<B: Backend> Engine<B> {
                 Some(s) => {
                     s.req = StreamRequest { stream_id: s.stream_id, ..req };
                     s.abr = AbrController::new(kbps, kbps);
+                    if let Some(share) = link_share {
+                        s.abr.start_below(share);
+                    }
                     s.warning = warning;
                     s.downgraded = a.downgraded;
                     self.restart_stream(m.id);
                 }
                 None => {
                     let stream_id = self.free_stream_id();
+                    let mut abr = AbrController::new(kbps, kbps);
+                    if let Some(share) = link_share {
+                        abr.start_below(share);
+                    }
                     self.streams.insert(
                         m.id,
                         Stream {
@@ -1099,17 +1227,18 @@ impl<B: Backend> Engine<B> {
                             live: Arc::new(AtomicBool::new(false)),
                             generation: Arc::new(AtomicU32::new(0)),
                             configured: 0,
-                            abr: AbrController::new(kbps, kbps),
+                            abr,
                             downgraded: a.downgraded,
                             warning,
                             rx: None,
                             fps_sent: 0.0,
                             behind_secs: 0,
+                            lag_secs: 0,
+                            lag_why: None,
                             capture_ms: 0.0,
                             pack_ms: 0.0,
                             send_kbps: 0,
                             encode_ms: 0.0,
-                            slow_secs: 0,
                             cursor_seq: 0,
                             shown: false,
                         },
@@ -1211,28 +1340,129 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Every few seconds: while macOS reports serious heat, Sharp displays
-    /// run as Fast (about half the encoder work). Returns true on a change.
-    fn check_heat(&mut self) -> bool {
+    /// Every few seconds: is macOS reporting serious heat? While it is,
+    /// overload protection lowers every display step by step.
+    fn check_heat(&mut self) {
         let serious = self.backend.thermal_serious();
         if serious {
             self.cool_secs = 0;
             if !self.hot {
                 self.hot = true;
                 tracing::warn!("Mac thermal state is serious");
-                self.alert("The Mac is running hot, so Sharp displays use Fast until it cools down");
-                return true;
+                self.alert("The Mac is running hot, so Annex is lowering the picture until it cools down");
             }
         } else if self.hot {
             self.cool_secs += 5;
             if self.cool_secs >= COOL_SECS {
                 self.hot = false;
                 tracing::info!("Mac has cooled down");
-                self.alert("The Mac has cooled down, so displays are back to their usual picture");
-                return true;
+                self.note("The Mac has cooled down; the picture comes back step by step");
             }
         }
-        false
+    }
+
+    /// Every few seconds: on battery (or Low Power Mode), displays left on
+    /// Auto use Fast. Returns true on a change.
+    fn check_power(&mut self) -> bool {
+        let saving = self.backend.power_saving();
+        if saving == self.power_saving {
+            return false;
+        }
+        self.power_saving = saving;
+        tracing::info!(saving, "power saving changed");
+        if saving {
+            self.alert("On battery: displays on Auto use Fast to save power");
+        } else {
+            self.note("On power again: displays on Auto pick their mode as usual");
+        }
+        true
+    }
+
+    /// Once a second: lowers what a monitor runs while it (or the Mac) can't
+    /// keep up, and brings it back once things have been fine for a while
+    /// (relief.rs has the order). Returns true when streams must be rebuilt.
+    fn manage_load(&mut self) -> bool {
+        let now = Instant::now();
+        self.gpu_percent = self.backend.gpu_busy_percent();
+        let gpu = self.gpu_percent.unwrap_or(0);
+        self.gpu_busy_secs = if gpu >= GPU_BUSY_PERCENT { self.gpu_busy_secs + 1 } else { 0 };
+        let gpu_busy = self.gpu_busy_secs >= GPU_BUSY_SECS;
+        // The GPU is shared: lower only the costliest stream for it.
+        let costliest = gpu_busy
+            .then(|| {
+                self.streams
+                    .values()
+                    .filter(|s| s.live.load(Ordering::Relaxed))
+                    .max_by_key(|s| {
+                        let fps = self.relief.get(&s.req.monitor_id).and_then(|r| r.fps_cap()).unwrap_or(s.req.fps);
+                        s.req.width as u64 * s.req.height as u64 * fps as u64 * if s.req.mode == VideoMode::Sharp { 2 } else { 1 }
+                    })
+                    .map(|s| s.req.monitor_id)
+            })
+            .flatten();
+
+        let mut rebuild = false;
+        let ids: Vec<u64> = self.streams.keys().copied().collect();
+        for id in ids {
+            let Some(s) = self.streams.get(&id) else { continue };
+            if !s.live.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(m) = self.monitors.iter().find(|m| m.id == id) else { continue };
+            let pick = self.cfg.picture(id);
+            let relief = self.relief.entry(id).or_default();
+            let ctx = ReliefCtx {
+                auto_mode: m.pinned_mode.pinned().is_none(),
+                sharp: s.req.mode == VideoMode::Sharp,
+                auto_fps: pick.fps == AUTO_FPS,
+                fps: relief.fps_cap().map_or(s.req.fps, |c| c.min(s.req.fps)),
+                can_1080: pick.resolution == ResolutionPref::Native
+                    && m.native_h > 1080
+                    && matches!(m.source, SourcePref::Extend),
+            };
+            let lag_overload = s.lag_secs >= OVERLOAD_LAG_SECS;
+            let gpu_here = costliest == Some(id);
+            let overload = self.hot || gpu_here || lag_overload;
+            let why = if self.hot {
+                "the Mac is running hot".to_string()
+            } else if gpu_here {
+                format!("the Mac's GPU is {gpu} % busy")
+            } else {
+                s.lag_why.unwrap_or("the stream can't keep up").to_string()
+            };
+            let trouble = s.lag_secs >= LAG_SECS || overload;
+            let (stream_id, req_fps, name) = (s.stream_id, s.req.fps, m.name.clone());
+            if trouble
+                && relief.may_step(now)
+                && let Some(step) = relief.next_step(ctx, overload)
+            {
+                relief.take(step, why.clone(), now);
+                tracing::warn!(monitor = %name, step = ?step, why = %why, "lowering the picture");
+                match step {
+                    Step::AutoFps(f) | Step::Fps(f) => self.backend.set_frame_cap(stream_id, f),
+                    _ => rebuild = true,
+                }
+                let msg = format!("{name}: {} because {why}", step.describe());
+                if step.overrides_user() { self.alert(msg) } else { self.note(msg) }
+                continue;
+            }
+            let clean = !trouble && !self.hot && gpu < GPU_OK_PERCENT;
+            if let Some(step) = relief.tick(clean, now) {
+                let cap = relief.fps_cap().unwrap_or(req_fps);
+                tracing::info!(monitor = %name, step = ?step, "picture comes back");
+                match step {
+                    Step::AutoFps(_) | Step::Fps(_) => self.backend.set_frame_cap(stream_id, cap),
+                    _ => rebuild = true,
+                }
+                self.note(format!("{name}: no longer {}", step.describe()));
+            }
+        }
+        rebuild
+    }
+
+    /// The link limit, if learned recently.
+    fn link_limit(&self) -> Option<(u32, Instant)> {
+        self.link_limit.filter(|(_, t)| t.elapsed() < LINK_LIMIT_TTL)
     }
 
     /// The user's bitrate for a monitor, or `auto_kbps` when it has none.
@@ -1247,13 +1477,15 @@ impl<B: Backend> Engine<B> {
     /// (Re)starts the backend stream and (re)configures the receiver.
     fn restart_stream(&mut self, monitor_id: u64) {
         let Some(session) = self.session.as_ref().map(|s| s.id) else { return };
+        let cap = self.relief.get(&monitor_id).and_then(|r| r.fps_cap());
         let Some(s) = self.streams.get_mut(&monitor_id) else { return };
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         s.live.store(false, Ordering::Release);
         s.configured = session;
-        s.slow_secs = 0;
         s.shown = false;
         s.behind_secs = 0;
+        s.lag_secs = 0;
+        s.lag_why = None;
         let sink = FrameSink {
             stream_id: s.stream_id,
             shared: self.sink.clone(),
@@ -1277,7 +1509,12 @@ impl<B: Backend> Engine<B> {
         };
         tracing::info!(stream = s.stream_id, monitor = %req.monitor_name, w = req.width, h = req.height, mode = req.mode.as_str(), fps = req.fps, "starting stream");
         match self.backend.start_stream(&req, sink) {
-            Ok(()) => self.send(ControlMsg::StreamConfig(cfg)),
+            Ok(()) => {
+                if let Some(cap) = cap.filter(|c| *c < req.fps) {
+                    self.backend.set_frame_cap(req.stream_id, cap);
+                }
+                self.send(ControlMsg::StreamConfig(cfg))
+            }
             Err(e) => {
                 let id = s.stream_id;
                 tracing::error!(stream = id, "backend could not start the stream: {e:#}");
@@ -1289,6 +1526,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn stop_stream(&mut self, monitor_id: u64) {
+        self.relief.remove(&monitor_id);
         if let Some(s) = self.streams.remove(&monitor_id) {
             tracing::info!(stream = s.stream_id, monitor = %s.req.monitor_name, "stopping stream");
             s.live.store(false, Ordering::Release);
@@ -1453,25 +1691,34 @@ impl<B: Backend> Engine<B> {
                     "stream stats"
                 );
             }
-            // Spec 4.3: an encoder that can't keep Sharp at its frame rate drops to Fast.
+            // Is this stream keeping up? The Mac's encoder skipping frames
+            // or falling behind, or the PC piling frames up or decoding too
+            // slowly, feed overload protection (relief.rs).
+            let fps_now = self.relief.get(&s.req.monitor_id).and_then(|r| r.fps_cap()).map_or(s.req.fps, |c| c.min(s.req.fps));
+            let live = s.live.load(Ordering::Relaxed);
             let skipping = m.captured >= 20 && m.sent * 10 < m.captured * 9;
-            let slow = skipping || encode.unwrap_or(0.0) > slow_encode_ms(s.req.fps);
-            if s.live.load(Ordering::Relaxed) && slow {
+            let slow = skipping || encode.unwrap_or(0.0) > slow_encode_ms(fps_now);
+            let pc_slow = s.rx.as_ref().is_some_and(|r| {
+                r.frames_presented > 0 && (r.queue_depth >= 4 || r.decode_ms as f64 > 1000.0 / fps_now.max(1) as f64)
+            });
+            if live && slow {
                 s.behind_secs += 1;
                 if s.behind_secs == SLOW_SECS {
-                    tracing::warn!(stream = s.stream_id, fps = s.req.fps, encode_ms = s.encode_ms, captured = m.captured, sent = m.sent, "encoder can't keep this frame rate");
+                    tracing::warn!(stream = s.stream_id, fps = fps_now, mode = s.req.mode.as_str(), encode_ms = s.encode_ms, captured = m.captured, sent = m.sent, "encoder can't keep up");
                 }
             } else {
                 s.behind_secs = 0;
             }
-            if s.req.mode == VideoMode::Sharp && s.live.load(Ordering::Relaxed) && slow {
-                s.slow_secs += 1;
-                if s.slow_secs == SLOW_SECS && self.force_fast.insert(s.req.monitor_id) {
-                    tracing::warn!(stream = s.stream_id, encode_ms = s.encode_ms, captured = m.captured, sent = m.sent, "encoder too slow for Sharp");
-                    reassign = true;
+            if live && (slow || pc_slow) {
+                s.lag_secs += 1;
+                s.lag_why = Some(if slow { "the Mac's encoder can't keep up" } else { "the PC can't keep up" });
+                if s.lag_secs == SLOW_SECS && pc_slow && !slow {
+                    let r = s.rx.as_ref();
+                    tracing::warn!(stream = s.stream_id, fps = fps_now, decode_ms = r.map(|r| r.decode_ms), queue = r.map(|r| r.queue_depth), "PC can't keep up");
                 }
             } else {
-                s.slow_secs = 0;
+                s.lag_secs = 0;
+                s.lag_why = None;
             }
             report.push(SenderStreamStats {
                 stream_id: s.stream_id,
@@ -1511,9 +1758,11 @@ impl<B: Backend> Engine<B> {
                 self.send_cursor(&p);
             }
         }
-        if self.seconds.is_multiple_of(5) && self.check_heat() {
-            reassign = true;
+        if self.seconds.is_multiple_of(5) {
+            self.check_heat();
+            reassign |= self.check_power();
         }
+        reassign |= self.manage_load();
         self.check_trials();
         if reassign {
             self.reconcile();
@@ -1575,8 +1824,8 @@ fn same_picture(a: &StreamRequest, b: &StreamRequest) -> bool {
 fn describe(p: PictureSetting) -> String {
     let res = match p.resolution {
         ResolutionPref::P1080 => "1080p",
-        ResolutionPref::P1440 => "1440p",
         ResolutionPref::Native => "native resolution",
     };
-    format!("{res} at {} fps with HiDPI {}", p.fps, if p.hidpi { "on" } else { "off" })
+    let fps = if p.fps == AUTO_FPS { "Auto frame rate".to_string() } else { format!("{} fps", p.fps) };
+    format!("{res} at {fps} with HiDPI {}", if p.hidpi { "on" } else { "off" })
 }

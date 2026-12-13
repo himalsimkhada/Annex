@@ -193,7 +193,7 @@ function renderShell(v) {
   let msg = ui.error;
   if (!msg && v.state === 'connected' && !v.receiver_hevc_ok) msg = 'The PC’s graphics driver reports no HEVC decoding, so it can’t show the stream.';
   if (!msg && v.alert) msg = v.alert;
-  if (!msg && v.hot) msg = 'The Mac is running hot, so Sharp displays use Fast until it cools down.';
+  if (!msg && v.hot) msg = 'The Mac is running hot, so Annex is lowering the picture until it cools down.';
   if (!msg && v.state !== 'connected' && v.message) msg = v.message;
   showIf($('message'), !!msg);
   setText($('message-text'), msg);
@@ -343,7 +343,7 @@ function renderDisplays(v) {
 }
 
 const MODE_HELP = {
-  auto: 'Annex picks for you: the first monitor that’s on gets Sharp, the others Fast, and it drops to Fast when the Mac can’t keep up.',
+  auto: 'Annex picks for you: the first monitor that’s on gets Sharp, the others Fast. It uses Fast when the Mac can’t keep up or runs on battery.',
   sharp: 'Exact colour (4:4:4). Best for text, code and interface.',
   fast: 'Plain 4:2:0 at a lower bitrate. Best for video and motion.',
 };
@@ -359,12 +359,29 @@ function renderSettings(v, m) {
   setSwitch($('set-switch'), p.enabled);
 
   setSeg($('seg-mode'), p.mode);
-  const eff = s && s.live ? `${s.mode} · ${s.mode === 'Sharp' ? '4:4:4' : '4:2:0'}${s.downgraded ? ' · lowered by encoder load' : ''}` : p.enabled ? (v.state === 'connected' ? 'Starting…' : 'Waiting for the PC') : p.mode === 'auto' ? 'Picked when on' : `${p.mode === 'sharp' ? 'Sharp' : 'Fast'} when on`;
+  // The buttons show what runs: Auto names its pick, and a dot marks the
+  // mode actually running when Annex lowered the user's own pick.
+  const live = !!(s && s.live);
+  const running = live ? s.mode.toLowerCase() : null;
+  for (const b of $('seg-mode').querySelectorAll('button')) {
+    if (b.dataset.v === 'auto') setText(b, p.mode === 'auto' && live ? `Auto · ${s.mode}` : 'Automatic');
+    toggle(b, 'running', p.mode !== 'auto' && running != null && b.dataset.v === running && running !== p.mode);
+  }
+  const eff = live ? `${s.mode} · ${s.mode === 'Sharp' ? '4:4:4' : '4:2:0'}${s.downgraded ? ' · lowered by Annex' : ''}` : p.enabled ? (v.state === 'connected' ? 'Starting…' : 'Waiting for the PC') : p.mode === 'auto' ? 'Picked when on' : `${p.mode === 'sharp' ? 'Sharp' : 'Fast'} when on`;
   setText($('eff-label'), eff);
   setStyle($('eff-label'), 'color', s && s.mode === 'Sharp' ? SHARP : 'var(--muted)');
   let help = MODE_HELP[p.mode] || MODE_HELP.auto;
-  if (p.mode === 'auto' && s && s.live) help += ` This one is ${s.mode} right now.`;
+  if (p.mode === 'auto' && live) help += ` This one is ${s.mode} right now.`;
+  if (p.mode === 'auto' && v.power_saving) help += ' On battery now, so it uses Fast.';
   setText($('mode-help'), help);
+
+  // What Annex lowered on its own, and why.
+  const lowered = live ? s.lowered : [];
+  showIf($('lowered'), lowered.length > 0);
+  if (lowered.length) {
+    setText($('lowered-text'), `Annex lowered this display to keep it running:\n${lowered.map((x) => `• ${x}`).join('\n')}${s.lowered_1080 ? '' : '\nIt comes back on its own once things have been fine for a minute.'}`);
+  }
+  showIf($('restore-native'), live && s.lowered_1080);
 
   renderResolution(v, m, p, s);
   renderFps(v, m, p, s);
@@ -409,16 +426,19 @@ function renderSettings(v, m) {
 function renderResolution(v, m, p, s) {
   setSeg($('seg-res'), p.resolution);
   const size = (val) => m.sizes.find((x) => x.value === val);
+  const lowered1080 = !!(s && s.live && s.lowered_1080);
   for (const b of $('seg-res').querySelectorAll('button')) {
     const z = size(b.dataset.v);
     setAttr(b, 'title', z ? `${z.width}×${z.height}` : null);
+    toggle(b, 'running', lowered1080 && b.dataset.v === '1080p');
   }
   const z = size(p.resolution);
   setText($('res-now'), s && s.live ? `${s.width}×${s.height}` : z ? `${z.width}×${z.height}` : '');
   let help = p.resolution === '1080p'
-    ? 'The safe default. Uses the least encoder work and battery.'
-    : 'Sharper text on a big monitor, but more encoder work, bitrate and battery.';
-  if (z && p.resolution !== '1080p' && z.width === size('1080p')?.width) help = 'This monitor is no bigger than 1080p, so this is the same as 1080p.';
+    ? 'Uses the least encoder work, bitrate and battery.'
+    : 'The monitor’s own size: sharpest, but more encoder work, bitrate and battery than 1080p.';
+  if (z && z.width === size(p.resolution === '1080p' ? 'native' : '1080p')?.width) help += ' On this monitor Native and 1080p are the same size.';
+  if (lowered1080) help += ' Lowered to 1080p for now; it stays there until you restore it, since changing it moves your windows.';
   if (z && !z.sharp_ok) help += ' Too wide for Sharp, so it runs as Fast.';
   if (m.trying) help += ' Trying it: if the PC shows no picture in 40 seconds, Annex goes back to the last setting that worked.';
   setText($('res-help'), help);
@@ -436,23 +456,26 @@ function renderResolution(v, m, p, s) {
 function renderFps(v, m, p, s) {
   setSeg($('seg-fps'), String(p.fps));
   const hz = Math.round(m.refresh_hz);
+  const live = s && s.live;
   for (const b of $('seg-fps').querySelectorAll('button')) {
     const f = Number(b.dataset.v);
-    b.disabled = hz > 0 && f > hz + 1;
+    if (f === 0) setText(b, p.fps === 0 && live ? `Auto · ${s.fps_now}` : 'Automatic');
+    b.disabled = f > 0 && hz > 0 && f > hz + 1;
     setAttr(b, 'title', b.disabled ? `The PC monitor runs at ${hz} Hz` : null);
+    // A fixed pick that Annex lowered: the dot marks the rate it runs at.
+    toggle(b, 'running', !!live && p.fps !== 0 && f !== 0 && f === s.fps_now && s.fps_now < s.fps_target);
   }
-  const live = s && s.live;
   // What reaches the PC: fewer frames while the screen is still is normal.
-  setText($('fps-now'), live ? `${s.fps_presented.toFixed(0)} of ${s.fps_target} fps shown` : '');
+  setText($('fps-now'), live ? `${s.fps_presented.toFixed(0)} of ${s.fps_now} fps shown` : '');
   const helps = {
+    0: 'Runs at 60 and drops to 30 only while the Mac or the PC can’t keep up, then goes back to 60.',
     30: 'Half the capture and encoding work of 60: saves battery. Fine for code and text; scrolling looks less smooth.',
-    60: 'The usual. Smooth for most work.',
-    90: 'Smoother motion, more encoder work and battery. Sharp holds 90 only at smaller sizes.',
-    120: 'Experimental. Runs as Fast only, and the encoder must finish each frame in 8 ms.',
+    60: 'Always 60, unless the Mac overheats or is overloaded.',
+    90: 'Smoother motion, more encoder work, bitrate and battery.',
   };
-  let help = helps[p.fps] || helps[60];
-  if (m.fps_effective < p.fps) help += ` The PC monitor runs at ${hz} Hz, so this display runs at ${m.fps_effective} fps. Raise its refresh rate in Windows display settings to go higher.`;
-  if (live && s.encoder_behind) help += ` The Mac can’t encode ${s.fps_target} fps at this size: frames are being skipped. Try a lower frame rate or resolution.`;
+  let help = helps[p.fps] ?? helps[0];
+  if (p.fps > 0 && m.fps_effective < p.fps) help += ` The PC monitor runs at ${hz} Hz, so this display runs at ${m.fps_effective} fps. Raise its refresh rate in Windows display settings to go higher.`;
+  if (live && s.encoder_behind) help += ` The Mac can’t encode ${s.fps_now} fps at this size: frames are being skipped.`;
   else if (live) help += ' The count drops when the screen is still; move a window to test it.';
   if (m.trying) help += ' Trying it: if the PC shows no picture in 40 seconds, Annex goes back to the last setting that worked.';
   setText($('fps-help'), help);
@@ -471,6 +494,7 @@ function renderBitrate(v, p, s) {
   let help = p.bitrate == null
     ? 'Annex picks a bitrate for the size and mode, and lowers it when the network loses packets.'
     : `Starts at ${p.bitrate} Mbps and never goes higher. Annex still lowers it when the network loses packets.`;
+  if (v.link_limit_mbps != null) help += ` The link started losing packets at about ${v.link_limit_mbps.toFixed(0)} Mbps for all displays together, so Annex stays below that.`;
   if (live && s.bitrate_mbps < s.bitrate_cap_mbps - 0.5) help += ` Lowered from ${s.bitrate_cap_mbps.toFixed(0)} Mbps by packet loss.`;
   else if (live && p.bitrate == null) help += ` This one starts at ${s.bitrate_cap_mbps.toFixed(0)} Mbps.`;
   setText($('bitrate-help'), help);
@@ -501,6 +525,16 @@ function renderLive(v, m) {
     : v.state === 'connected' ? 'Waiting for the first frame…' : 'The display stays plugged in while Annex reconnects.');
   showIf($('live-warn'), !!(s && s.warning));
   setText($('live-warn'), s && s.warning ? s.warning : '');
+  // Can't keep up with what the user picked: offer the fix, apply nothing.
+  const sugFast = live && s.suggest_fast;
+  const sugFps = live ? s.suggest_fps : null;
+  showIf($('suggest'), !!(sugFast || sugFps));
+  if (sugFast || sugFps) {
+    setText($('suggest-text'), 'This display can’t keep up with these settings.');
+    showIf($('suggest-fast'), !!sugFast);
+    showIf($('suggest-fps'), !!sugFps);
+    if (sugFps) setText($('suggest-fps'), `Use ${sugFps} fps`);
+  }
 
   const grid = $('stats');
   if (!grid.children.length) {
@@ -594,6 +628,8 @@ function renderConnection(v, t) {
   setText($('c-ports'), v.ports || '—');
   setText($('c-link'), connected && v.link ? v.link : '—');
   setText($('c-rtt'), connected && v.rtt_ms != null ? `${v.rtt_ms.toFixed(1)} ms` : '—');
+  setText($('c-limit'), v.link_limit_mbps != null ? `≈ ${v.link_limit_mbps.toFixed(0)} Mbps (all displays)` : 'No loss seen yet');
+  setText($('c-gpu'), v.gpu_percent != null ? `${v.gpu_percent} % busy${v.power_saving ? ' · on battery' : ''}` : '—');
   tweenText($('l-mbps'), t.mbps);
   tweenText($('l-ms'), t.ms);
   tweenText($('l-loss'), t.loss, 2);
@@ -797,6 +833,19 @@ $('seg-fps').addEventListener('click', (e) => {
   const b = e.target.closest('button');
   const m = selectedMonitor();
   if (b && m && !b.disabled) act(setMonitor(m.id, 'fps', Number(b.dataset.v)));
+});
+$('restore-native').addEventListener('click', () => {
+  const m = selectedMonitor();
+  if (m) act(invoke('restore_resolution', { id: m.id }));
+});
+$('suggest-fast').addEventListener('click', () => {
+  const m = selectedMonitor();
+  if (m) act(setMonitor(m.id, 'mode', 'fast'));
+});
+$('suggest-fps').addEventListener('click', () => {
+  const m = selectedMonitor();
+  const s = m && streamOf(current, m.id);
+  if (m && s && s.suggest_fps) act(setMonitor(m.id, 'fps', s.suggest_fps));
 });
 $('hidpi-switch').addEventListener('click', () => {
   const m = selectedMonitor();

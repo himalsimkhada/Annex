@@ -133,13 +133,13 @@ pub struct SenderConfig {
     /// that isn't listed uses the automatic bitrate for its size and mode.
     #[serde(default)]
     pub bitrate_kbps: BTreeMap<String, u32>,
-    /// Receiver monitor id → stream resolution. Missing is 1080p.
+    /// Receiver monitor id → stream resolution. Missing is native.
     #[serde(default)]
     pub resolution: BTreeMap<String, ResolutionPref>,
-    /// Receiver monitor id → HiDPI virtual display. Missing is on.
+    /// Receiver monitor id → HiDPI virtual display. Missing is off.
     #[serde(default)]
     pub hidpi: BTreeMap<String, bool>,
-    /// Receiver monitor id → frames per second. Missing is 60.
+    /// Receiver monitor id → frames per second, 0 for Auto. Missing is Auto.
     #[serde(default)]
     pub fps: BTreeMap<String, u32>,
     /// Receiver monitor id → the last picture setting that showed on the PC
@@ -164,18 +164,19 @@ pub struct SenderConfig {
 pub struct PictureSetting {
     pub resolution: ResolutionPref,
     pub hidpi: bool,
-    /// Frames per second picked (the PC monitor's refresh may lower it).
+    /// Frames per second picked, 0 for Auto (the PC monitor's refresh may
+    /// lower it).
     #[serde(default = "default_fps")]
     pub fps: u32,
 }
 
 fn default_fps() -> u32 {
-    crate::modes::DEFAULT_FPS
+    crate::modes::DEFAULT_FPS_PREF
 }
 
 impl Default for PictureSetting {
     fn default() -> Self {
-        PictureSetting { resolution: ResolutionPref::default(), hidpi: true, fps: default_fps() }
+        PictureSetting { resolution: ResolutionPref::default(), hidpi: false, fps: default_fps() }
     }
 }
 
@@ -206,7 +207,7 @@ impl SenderConfig {
         PictureSetting {
             resolution: self.resolution.get(&key).copied().unwrap_or(d.resolution),
             hidpi: self.hidpi.get(&key).copied().unwrap_or(d.hidpi),
-            fps: self.fps.get(&key).copied().filter(|f| crate::modes::FPS_CHOICES.contains(f)).unwrap_or(d.fps),
+            fps: self.fps.get(&key).copied().filter(|f| crate::modes::valid_fps_pref(*f)).unwrap_or(d.fps),
         }
     }
 
@@ -233,7 +234,11 @@ impl SenderConfig {
 
     /// The last picture setting known to work on a monitor.
     pub fn confirmed_picture(&self, monitor_id: u64) -> PictureSetting {
-        self.confirmed.get(&monitor_id.to_string()).copied().unwrap_or_default()
+        let mut p = self.confirmed.get(&monitor_id.to_string()).copied().unwrap_or_default();
+        if !crate::modes::valid_fps_pref(p.fps) {
+            p.fps = default_fps();
+        }
+        p
     }
 
     /// Slot for a receiver monitor, assigning the lowest free one on first sight.
@@ -353,7 +358,7 @@ mod tests {
     fn picture_settings_roundtrip() {
         let mut c = SenderConfig::fresh();
         assert_eq!(c.picture(7), PictureSetting::default());
-        let p = PictureSetting { resolution: ResolutionPref::Native, hidpi: false, fps: 30 };
+        let p = PictureSetting { resolution: ResolutionPref::P1080, hidpi: true, fps: 30 };
         c.set_picture(7, p);
         c.confirmed.insert("7".into(), p);
         c.trying.insert("8".into());
@@ -363,8 +368,15 @@ mod tests {
         assert!(back.trying.contains("8"));
         c.set_picture(7, PictureSetting::default());
         assert!(c.resolution.is_empty() && c.hidpi.is_empty() && c.fps.is_empty());
-        // A confirmed setting saved before frame rates existed is 60 fps.
+        // Defaults: native, HiDPI off, Auto frame rate.
+        assert_eq!(PictureSetting::default(), PictureSetting { resolution: ResolutionPref::Native, hidpi: false, fps: 0 });
+        // Older settings: "1440p" reads as native, 120 fps as Auto, and a
+        // setting saved before frame rates existed is Auto.
         let old: PictureSetting = toml::from_str("resolution = \"1440p\"\nhidpi = true").unwrap();
-        assert_eq!(old.fps, 60);
+        assert_eq!((old.resolution, old.fps), (ResolutionPref::Native, 0));
+        c.fps.insert("9".into(), 120);
+        c.confirmed.insert("9".into(), PictureSetting { fps: 120, ..p });
+        assert_eq!(c.picture(9).fps, 0);
+        assert_eq!(c.confirmed_picture(9).fps, 0);
     }
 }

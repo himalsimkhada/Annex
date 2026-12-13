@@ -125,6 +125,12 @@
             </div>
             <button class="switch" role="switch" aria-checked="false" aria-label="Use as a Mac display" id="set-switch"><span class="track"><span class="knob"></span></span></button>
           </div>
+          <div class="lowered" id="lowered" hidden>
+            <p id="lowered-text"></p>
+            <div class="lowered-actions">
+              <button class="ghost small-btn" id="restore-native" hidden>Restore native resolution</button>
+            </div>
+          </div>
           <div class="fields">
             <div class="field">
               <div class="field-head">
@@ -142,9 +148,9 @@
                 <span class="label" id="res-l">Resolution</span>
                 <span class="tiny mono" id="res-now"></span>
               </div>
-              <div class="seg" role="group" aria-labelledby="res-l" id="seg-res" style="--n: 3">
+              <div class="seg" role="group" aria-labelledby="res-l" id="seg-res" style="--n: 2">
                 <span class="hl" aria-hidden="true"></span>
-                <button data-v="1080p">1080p</button><button data-v="1440p">1440p</button><button data-v="native">Native</button>
+                <button data-v="native">Native</button><button data-v="1080p">1080p</button>
               </div>
               <p class="help" id="res-help"></p>
             </div>
@@ -155,7 +161,7 @@
               </div>
               <div class="seg" role="group" aria-labelledby="fps-l" id="seg-fps" style="--n: 4">
                 <span class="hl" aria-hidden="true"></span>
-                <button data-v="30">30</button><button data-v="60">60</button><button data-v="90">90</button><button data-v="120">120</button>
+                <button data-v="0">Automatic</button><button data-v="30">30</button><button data-v="60">60</button><button data-v="90">90</button>
               </div>
               <p class="help" id="fps-help"></p>
             </div>
@@ -173,16 +179,14 @@
               </div>
               <select id="bitrate">
                 <option value="auto">Automatic</option>
-                <option value="15">15 Mbps</option>
                 <option value="20">20 Mbps</option>
                 <option value="30">30 Mbps</option>
                 <option value="40">40 Mbps</option>
                 <option value="50">50 Mbps</option>
                 <option value="60">60 Mbps</option>
+                <option value="70">70 Mbps</option>
                 <option value="80">80 Mbps</option>
                 <option value="100">100 Mbps</option>
-                <option value="120">120 Mbps</option>
-                <option value="150">150 Mbps</option>
               </select>
               <p class="help" id="bitrate-help"></p>
             </div>
@@ -224,6 +228,11 @@
           <div id="live-on">
             <div class="stat-grid" id="stats"></div>
             <p class="live-warn" id="live-warn" hidden></p>
+            <div class="suggest" id="suggest" hidden>
+              <span id="suggest-text"></span>
+              <button class="ghost small-btn" id="suggest-fast" hidden>Switch to Fast</button>
+              <button class="ghost small-btn" id="suggest-fps" hidden></button>
+            </div>
           </div>
           <div class="live-foot mono" id="live-foot"></div>
           <div class="off-state" id="live-off" hidden>
@@ -278,6 +287,8 @@
           <div><dt>Ports</dt><dd class="mono" id="c-ports"></dd></div>
           <div><dt>Link</dt><dd id="c-link"></dd></div>
           <div><dt>Round trip</dt><dd class="mono" id="c-rtt"></dd></div>
+          <div><dt>Loses packets above</dt><dd class="mono" id="c-limit"></dd></div>
+          <div><dt>Mac GPU</dt><dd class="mono" id="c-gpu"></dd></div>
         </dl>
       </section>
       <section class="card link-card rise" aria-labelledby="link-h" style="animation-delay: .06s">
