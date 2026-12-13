@@ -127,6 +127,10 @@ pub struct SenderConfig {
     /// monitor's shape instead of fitting it with black bars.
     #[serde(default)]
     pub mirror_match: BTreeSet<String>,
+    /// Receiver monitor id → bitrate picked by the user, in kbit/s. A monitor
+    /// that isn't listed uses the automatic bitrate for its size and mode.
+    #[serde(default)]
+    pub bitrate_kbps: BTreeMap<String, u32>,
 }
 
 impl SenderConfig {
@@ -139,6 +143,7 @@ impl SenderConfig {
             client_cursor: true,
             encoder_budget_mpx: None,
             mirror_match: BTreeSet::new(),
+            bitrate_kbps: BTreeMap::new(),
         }
     }
 
@@ -238,5 +243,18 @@ mod tests {
         assert_eq!(c.slot_for(10), 0);
         assert_eq!(c.slot_for(20), 1);
         assert_eq!(c.slot_for(10), 0);
+    }
+
+    #[test]
+    fn sender_config_without_bitrates_loads() {
+        let mut c = SenderConfig::fresh();
+        c.bitrate_kbps.insert("42".into(), 60_000);
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: SenderConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.bitrate_kbps.get("42"), Some(&60_000));
+        // Configs written before the setting existed still load.
+        let old: String = text.lines().take_while(|l| !l.starts_with("[bitrate_kbps]")).collect::<Vec<_>>().join("\n");
+        let back: SenderConfig = toml::from_str(&old).unwrap();
+        assert!(back.bitrate_kbps.is_empty());
     }
 }

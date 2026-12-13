@@ -363,6 +363,8 @@ function renderSettings(v, m) {
   if (p.mode === 'auto' && s && s.live) help += ` This one is ${s.mode} right now.`;
   setText($('mode-help'), help);
 
+  renderBitrate(v, p, s);
+
   const mirror = p.source !== 'extend';
   setSeg($('seg-src'), mirror ? 'mirror' : 'extend');
   $('seg-src').querySelector('[data-v="mirror"]').disabled = !v.mac_displays.length;
@@ -397,6 +399,24 @@ function renderSettings(v, m) {
       ? 'Match is sharper and fills the PC monitor. Your Mac’s own screen gets the bars instead. Best when the PC monitor is your main screen.'
       : 'Fit keeps your Mac’s shape, so the PC monitor shows black bars.');
   }
+}
+
+function renderBitrate(v, p, s) {
+  const sel = $('bitrate');
+  const want = p.bitrate == null ? 'auto' : String(p.bitrate);
+  if (document.activeElement !== sel) {
+    // A value from the config that isn't in the list still shows.
+    if (![...sel.options].some((o) => o.value === want)) sel.append(h('option', { value: want }, `${want} Mbps`));
+    if (sel.value !== want) sel.value = want;
+  }
+  const live = s && s.live;
+  setText($('bitrate-now'), live ? `${s.bitrate_mbps.toFixed(0)} Mbps now` : '');
+  let help = p.bitrate == null
+    ? 'Annex picks a bitrate for the size and mode, and lowers it when the network loses packets.'
+    : `Starts at ${p.bitrate} Mbps and never goes higher. Annex still lowers it when the network loses packets.`;
+  if (live && s.bitrate_mbps < s.bitrate_cap_mbps - 0.5) help += ` Lowered from ${s.bitrate_cap_mbps.toFixed(0)} Mbps by packet loss.`;
+  else if (live && p.bitrate == null) help += ` This one starts at ${s.bitrate_cap_mbps.toFixed(0)} Mbps.`;
+  setText($('bitrate-help'), help);
 }
 
 const STATS = [
@@ -655,6 +675,11 @@ $('mirror-src').addEventListener('change', (e) => {
   const m = selectedMonitor();
   e.target.blur();
   if (m) act(setMonitor(m.id, 'source', e.target.value));
+});
+$('bitrate').addEventListener('change', (e) => {
+  const m = selectedMonitor();
+  e.target.blur();
+  if (m) act(setMonitor(m.id, 'bitrate', e.target.value === 'auto' ? null : Number(e.target.value)));
 });
 $('seg-shape').addEventListener('click', (e) => {
   const b = e.target.closest('button');

@@ -143,12 +143,14 @@ function monitorView(v, m) {
     mode: withPending(`${id}:mode`, m.mode),
     source: withPending(`${id}:source`, m.source),
     match: withPending(`${id}:match`, m.mirror_match),
+    bitrate: withPending(`${id}:bitrate`, m.bitrate_mbps ?? null),
   };
 }
 async function setMonitor(id, key, value) {
   setPending(`${id}:${key}`, value);
   try {
     if (key === 'match') await invoke('set_mirror_match', { id, on: value });
+    else if (key === 'bitrate') await invoke('set_bitrate', { id, mbps: value });
     else {
       const args = { id, enabled: null, mode: null, source: null };
       args[key] = value;

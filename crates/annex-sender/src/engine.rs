@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use annex_core::abr::AbrController;
 use annex_core::config::{self, SenderConfig};
-use annex_core::modes::{EncoderBudget, MonitorDemand, assign_modes};
+use annex_core::modes::{EncoderBudget, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes};
 use annex_core::resolution::{fit_within, stream_size};
 use annex_core::stats::us_since;
 use annex_proto::control::{
@@ -96,6 +96,8 @@ pub struct StreamStatus {
     pub mirror: bool,
     pub live: bool,
     pub bitrate_kbps: u32,
+    /// Where the bitrate starts and the most adaptation raises it to.
+    pub bitrate_cap_kbps: u32,
     pub fec_percent: u8,
     pub fps_sent: f32,
     pub fps_presented: f32,
@@ -120,6 +122,9 @@ pub struct Status {
     pub client_cursor: bool,
     /// Monitors whose mirror matches the PC monitor's shape (Mac-side setting).
     pub mirror_match: Vec<u64>,
+    /// Monitors with a bitrate picked by the user (Mac-side setting), in
+    /// kbit/s. Missing monitors are automatic.
+    pub bitrate_prefs: BTreeMap<u64, u32>,
     pub pairing: PairingState,
     /// Last thing worth telling the user.
     pub message: Option<String>,
@@ -145,6 +150,7 @@ impl Default for Status {
             streams: Vec::new(),
             client_cursor: true,
             mirror_match: Vec::new(),
+            bitrate_prefs: BTreeMap::new(),
             pairing: PairingState::Idle,
             message: None,
             grace_until: None,
@@ -160,6 +166,7 @@ enum Cmd {
     SetMonitorPrefs { monitor_id: u64, enabled: Option<bool>, pinned_mode: Option<ModePref>, source: Option<SourcePref> },
     SetClientCursor(bool),
     SetMirrorMatch { monitor_id: u64, on: bool },
+    SetBitrate { monitor_id: u64, kbps: Option<u32> },
     Shutdown(Sender<()>),
 }
 
@@ -219,6 +226,13 @@ impl EngineHandle {
     /// monitor's shape, `false` fits it with black bars.
     pub fn set_mirror_match(&self, monitor_id: u64, on: bool) {
         let _ = self.cmd.send(Cmd::SetMirrorMatch { monitor_id, on });
+    }
+
+    /// Bitrate for a monitor in kbit/s, clamped to 15–150 Mbit/s, or `None`
+    /// for automatic. It is where the stream starts and the most adaptive
+    /// bitrate raises it to; loss still lowers it.
+    pub fn set_bitrate(&self, monitor_id: u64, kbps: Option<u32>) {
+        let _ = self.cmd.send(Cmd::SetBitrate { monitor_id, kbps });
     }
 
     /// Tells the PC goodbye and unplugs every display. Blocks up to a second.
@@ -428,6 +442,7 @@ impl<B: Backend> Engine<B> {
         st.mac_displays = self.mac_displays.clone();
         st.client_cursor = self.cfg.client_cursor;
         st.mirror_match = self.cfg.mirror_match.iter().filter_map(|id| id.parse().ok()).collect();
+        st.bitrate_prefs = self.cfg.bitrate_kbps.iter().filter_map(|(id, k)| Some((id.parse().ok()?, *k))).collect();
         st.grace_until = self.grace_until.filter(|_| self.session.is_none() && !self.streams.is_empty());
         st.peer_addr = self.session.as_ref().and_then(|s| s.socket.peer_addr().ok());
         st.video_addr = self.session.as_ref().map(|s| s.video);
@@ -448,6 +463,7 @@ impl<B: Backend> Engine<B> {
                     mirror: matches!(s.req.source, StreamSource::Mirror { .. }),
                     live: s.live.load(Ordering::Relaxed),
                     bitrate_kbps: s.abr.bitrate_kbps(),
+                    bitrate_cap_kbps: s.abr.cap_kbps(),
                     fec_percent: s.abr.fec_percent(),
                     fps_sent: s.fps_sent,
                     fps_presented: rx.map(|r| r.frames_presented as f32).unwrap_or(0.0),
@@ -510,6 +526,19 @@ impl<B: Backend> Engine<B> {
                 let key = monitor_id.to_string();
                 let changed = if on { self.cfg.mirror_match.insert(key) } else { self.cfg.mirror_match.remove(&key) };
                 if changed {
+                    self.save_config();
+                    self.reconcile();
+                }
+            }
+            Cmd::SetBitrate { monitor_id, kbps } => {
+                let key = monitor_id.to_string();
+                let kbps = kbps.map(|k| k.clamp(MIN_KBPS, MAX_KBPS));
+                let changed = match kbps {
+                    Some(k) => self.cfg.bitrate_kbps.insert(key, k) != Some(k),
+                    None => self.cfg.bitrate_kbps.remove(&key).is_some(),
+                };
+                if changed {
+                    tracing::info!(monitor = monitor_id, kbps = ?kbps, "bitrate setting changed");
                     self.save_config();
                     self.reconcile();
                 }
@@ -859,6 +888,7 @@ impl<B: Backend> Engine<B> {
             let before = self.cfg.slots.len();
             let slot = self.cfg.slot_for(m.id);
             slots_changed |= self.cfg.slots.len() != before;
+            let kbps = self.bitrate_for(m.id, a.bitrate_kbps);
             let req = StreamRequest {
                 stream_id: 0,
                 monitor_id: m.id,
@@ -870,7 +900,7 @@ impl<B: Backend> Engine<B> {
                 width: p.width,
                 height: p.height,
                 mode: a.mode,
-                bitrate_kbps: a.bitrate_kbps,
+                bitrate_kbps: kbps,
             };
             let warning = a.warning.clone().or(p.note);
             match self.streams.get_mut(&m.id) {
@@ -878,13 +908,22 @@ impl<B: Backend> Engine<B> {
                     s.warning = warning;
                     s.downgraded = a.downgraded;
                     s.req.monitor_name = req.monitor_name;
+                    if s.abr.cap_kbps() != kbps {
+                        // Only the bitrate changed: tell the running encoder.
+                        s.req.bitrate_kbps = kbps;
+                        s.abr.retarget(kbps);
+                        if s.configured == session {
+                            tracing::info!(stream = s.stream_id, kbps, "bitrate target changed");
+                            self.backend.set_bitrate(s.stream_id, kbps);
+                        }
+                    }
                     if s.configured != session {
                         self.restart_stream(m.id);
                     }
                 }
                 Some(s) => {
                     s.req = StreamRequest { stream_id: s.stream_id, ..req };
-                    s.abr = AbrController::new(a.bitrate_kbps, a.bitrate_kbps);
+                    s.abr = AbrController::new(kbps, kbps);
                     s.warning = warning;
                     s.downgraded = a.downgraded;
                     self.restart_stream(m.id);
@@ -899,7 +938,7 @@ impl<B: Backend> Engine<B> {
                             live: Arc::new(AtomicBool::new(false)),
                             generation: Arc::new(AtomicU32::new(0)),
                             configured: 0,
-                            abr: AbrController::new(a.bitrate_kbps, a.bitrate_kbps),
+                            abr: AbrController::new(kbps, kbps),
                             downgraded: a.downgraded,
                             warning,
                             rx: None,
@@ -917,6 +956,11 @@ impl<B: Backend> Engine<B> {
             self.save_config();
         }
         self.publish();
+    }
+
+    /// The user's bitrate for a monitor, or `auto_kbps` when it has none.
+    fn bitrate_for(&self, monitor_id: u64, auto_kbps: u32) -> u32 {
+        self.cfg.bitrate_kbps.get(&monitor_id.to_string()).map_or(auto_kbps, |k| (*k).clamp(MIN_KBPS, MAX_KBPS))
     }
 
     fn free_stream_id(&self) -> u8 {

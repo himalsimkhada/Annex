@@ -36,6 +36,19 @@ impl AbrController {
         self.bitrate_kbps
     }
 
+    /// The most this controller will raise the bitrate to.
+    pub fn cap_kbps(&self) -> u32 {
+        self.cap_kbps
+    }
+
+    /// Moves to a new target: the bitrate restarts at `kbps`, which is also
+    /// the new cap. FEC and the loss history are kept.
+    pub fn retarget(&mut self, kbps: u32) {
+        self.cap_kbps = kbps;
+        self.bitrate_kbps = kbps;
+        self.clean_secs = 0;
+    }
+
     pub fn fec_percent(&self) -> u8 {
         self.fec_percent
     }
@@ -87,5 +100,20 @@ mod tests {
         }
         assert_eq!(a.bitrate_kbps(), 80_000);
         assert_eq!(a.fec_percent(), DEFAULT_FEC);
+    }
+
+    #[test]
+    fn retarget_sets_start_and_cap() {
+        let mut a = AbrController::new(80_000, 80_000);
+        a.on_report(0.05);
+        a.on_report(0.05);
+        a.retarget(30_000);
+        assert_eq!(a.bitrate_kbps(), 30_000);
+        assert_eq!(a.cap_kbps(), 30_000);
+        assert_eq!(a.fec_percent(), 15);
+        for _ in 0..100 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 30_000);
     }
 }

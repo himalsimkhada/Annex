@@ -44,6 +44,8 @@ struct MonitorView {
     source: String,
     /// Mirror takes the PC monitor's shape instead of fitting with bars.
     mirror_match: bool,
+    /// Bitrate picked by the user in Mbit/s; `None` is automatic.
+    bitrate_mbps: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +58,8 @@ struct StreamView {
     mirror: bool,
     live: bool,
     bitrate_mbps: f32,
+    /// Start and ceiling of the adaptive bitrate.
+    bitrate_cap_mbps: f32,
     fec_percent: u8,
     fps_sent: f32,
     fps_presented: f32,
@@ -147,6 +151,7 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                     SourcePref::Mirror { display_uuid } => display_uuid.clone(),
                 },
                 mirror_match: s.mirror_match.contains(&m.id),
+                bitrate_mbps: s.bitrate_prefs.get(&m.id).map(|k| k / 1000),
             })
             .collect(),
         mac_displays: s.mac_displays,
@@ -162,6 +167,7 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 mirror: t.mirror,
                 live: t.live,
                 bitrate_mbps: t.bitrate_kbps as f32 / 1000.0,
+                bitrate_cap_mbps: t.bitrate_cap_kbps as f32 / 1000.0,
                 fec_percent: t.fec_percent,
                 fps_sent: t.fps_sent,
                 fps_presented: t.fps_presented,
@@ -220,6 +226,14 @@ fn set_monitor(
 fn set_mirror_match(state: State<AppState>, id: String, on: bool) -> Result<(), String> {
     let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
     state.engine.set_mirror_match(id, on);
+    Ok(())
+}
+
+/// `mbps` of `None` (or 0) is automatic.
+#[tauri::command]
+fn set_bitrate(state: State<AppState>, id: String, mbps: Option<u32>) -> Result<(), String> {
+    let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
+    state.engine.set_bitrate(id, mbps.filter(|m| *m > 0).map(|m| m.saturating_mul(1000)));
     Ok(())
 }
 
@@ -475,6 +489,7 @@ pub fn run() {
             forget,
             set_monitor,
             set_mirror_match,
+            set_bitrate,
             set_client_cursor,
             set_autostart,
             request_screen_recording,
