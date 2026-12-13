@@ -77,8 +77,8 @@ impl VirtualDisplay {
         unsafe {
             let desc: Retained<AnyObject> = msg_send![class(c"CGVirtualDisplayDescriptor")?, new];
             let _: () = msg_send![&desc, setName: &*NSString::from_str(name)];
-            let _: () = msg_send![&desc, setMaxPixelsWide: width];
-            let _: () = msg_send![&desc, setMaxPixelsHigh: height];
+            let _: () = msg_send![&desc, setMaxPixelsWide: width * 2];
+            let _: () = msg_send![&desc, setMaxPixelsHigh: height * 2];
             // ~100 ppi, so macOS picks a normal (non-Retina) scale.
             let mm = CGSize { width: width as f64 * 25.4 / 100.0, height: height as f64 * 25.4 / 100.0 };
             let _: () = msg_send![&desc, setSizeInMillimeters: mm];
@@ -95,7 +95,7 @@ impl VirtualDisplay {
             let mode_alloc: Allocated<AnyObject> = msg_send![class(c"CGVirtualDisplayMode")?, alloc];
             let mode: Retained<AnyObject> = msg_send![mode_alloc, initWithWidth: width, height: height, refreshRate: 60.0f64];
             let settings: Retained<AnyObject> = msg_send![class(c"CGVirtualDisplaySettings")?, new];
-            let _: () = msg_send![&settings, setHiDPI: 0u32];
+            let _: () = msg_send![&settings, setHiDPI: 1u32];
             let modes = NSArray::from_retained_slice(&[mode]);
             let _: () = msg_send![&settings, setModes: &*modes];
             let ok: bool = msg_send![&obj, applySettings: &*settings];

@@ -75,43 +75,50 @@ pub fn pack_fast(bgra: &[u8], w: usize, h: usize, stride: usize) -> Nv12 {
     Nv12 { width: w, height: h, y, uv }
 }
 
-/// Sharp: `2W×2H` NV12 where each source luma fills a 2×2 block and the
-/// chroma plane (`W×H` pairs) carries every source pixel's chroma.
+/// Sharp: exact 4:4:4 carried in a `W×2H` NV12 picture (`W` and `H` even).
+///
+/// - luma, top half: Y of every source pixel;
+/// - luma, bottom left: Cb of the odd columns; bottom right: their Cr;
+/// - chroma, top half: CbCr of even column, even row;
+/// - chroma, bottom half: CbCr of even column, odd row.
 pub fn pack_sharp(bgra: &[u8], w: usize, h: usize, stride: usize) -> Nv12 {
-    let ow = 2 * w;
-    let mut y = vec![0u8; ow * 2 * h];
-    let mut uv = vec![0u8; w * h * 2];
+    let mut y = vec![0u8; w * 2 * h];
+    let mut uv = vec![0u8; w * h];
     for j in 0..h {
         for i in 0..w {
             let (r, g, b) = px(bgra, stride, i, j);
             let (yy, cb, cr) = rgb_to_ycbcr(r, g, b);
-            let yq = q(yy);
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                y[(2 * j + dy) * ow + 2 * i + dx] = yq;
+            y[j * w + i] = q(yy);
+            if i % 2 == 1 {
+                let row = (h + j) * w;
+                y[row + i / 2] = q(cb);
+                y[row + w / 2 + i / 2] = q(cr);
+            } else {
+                let row = (j % 2) * (h / 2) + j / 2;
+                uv[row * w + i] = q(cb);
+                uv[row * w + i + 1] = q(cr);
             }
-            uv[j * ow + 2 * i] = q(cb);
-            uv[j * ow + 2 * i + 1] = q(cr);
         }
     }
-    Nv12 { width: ow, height: 2 * h, y, uv }
+    Nv12 { width: w, height: 2 * h, y, uv }
 }
 
-/// Receiver recombine for Sharp, per output pixel: mean of the 2×2 luma
-/// block and the point-sampled chroma. Returns BGRA.
+/// Receiver recombine for Sharp. Returns BGRA.
 pub fn unpack_sharp(nv: &Nv12) -> Vec<u8> {
-    let w = nv.width / 2;
+    let w = nv.width;
     let h = nv.height / 2;
     let mut out = vec![0u8; w * h * 4];
     for j in 0..h {
         for i in 0..w {
-            let mut ys = 0.0;
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                ys += nv.y[(2 * j + dy) * nv.width + 2 * i + dx] as f32;
-            }
-            let yy = ys / 4.0 / 255.0;
-            let cb = nv.uv[j * nv.width + 2 * i] as f32 / 255.0;
-            let cr = nv.uv[j * nv.width + 2 * i + 1] as f32 / 255.0;
-            let (r, g, b) = ycbcr_to_rgb(yy, cb, cr);
+            let yy = nv.y[j * w + i] as f32 / 255.0;
+            let (cb, cr) = if i % 2 == 1 {
+                let row = (h + j) * w;
+                (nv.y[row + i / 2], nv.y[row + w / 2 + i / 2])
+            } else {
+                let row = (j % 2) * (h / 2) + j / 2;
+                (nv.uv[row * w + i], nv.uv[row * w + i + 1])
+            };
+            let (r, g, b) = ycbcr_to_rgb(yy, cb as f32 / 255.0, cr as f32 / 255.0);
             let o = (j * w + i) * 4;
             out[o] = q(b);
             out[o + 1] = q(g);
@@ -144,5 +151,7 @@ mod tests {
         let back = unpack_sharp(&pack_sharp(&img, w, h, w * 4));
         let max_err = img.iter().zip(&back).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
         assert!(max_err <= 2, "8-bit YCbCr round trip error {max_err}");
+        let nv = pack_sharp(&img, w, h, w * 4);
+        assert_eq!((nv.width, nv.height, nv.uv.len()), (w, 2 * h, w * h));
     }
 }

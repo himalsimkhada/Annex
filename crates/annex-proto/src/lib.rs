@@ -24,7 +24,7 @@ pub mod reassembler;
 pub mod sim;
 
 /// Version of the wire protocol. Bumped on any incompatible change.
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 
 /// Version of the Annex application, sent in `Hello`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

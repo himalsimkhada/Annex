@@ -46,20 +46,25 @@ kernel void pack_fast(texture2d<float, access::read> src [[texture(0)]],
     chroma.write(float4(cbcr * 0.25, 0.0, 0.0), gid);
 }
 
-// One thread per source pixel: its luma fills a 2x2 block of the doubled
-// frame, its own chroma goes to the matching chroma sample.
+// Sharp: W x H 4:4:4 in a W x 2H frame (layout: annex-core pack.rs).
+// One thread per 2x2 block of source pixels.
 kernel void pack_sharp(texture2d<float, access::read> src [[texture(0)]],
                        texture2d<float, access::write> luma [[texture(1)]],
                        texture2d<float, access::write> chroma [[texture(2)]],
                        uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= src.get_width() || gid.y >= src.get_height()) return;
-    float3 c = ycc(src.read(gid).rgb);
-    uint2 b = gid * 2;
-    luma.write(float4(c.x), b);
-    luma.write(float4(c.x), b + uint2(1, 0));
-    luma.write(float4(c.x), b + uint2(0, 1));
-    luma.write(float4(c.x), b + uint2(1, 1));
-    chroma.write(float4(c.y, c.z, 0.0, 0.0), gid);
+    uint w = src.get_width();
+    uint h = src.get_height();
+    if (gid.x >= w / 2 || gid.y >= h / 2) return;
+    uint2 p = gid * 2;
+    for (uint dy = 0; dy < 2; dy++) {
+        float3 even = ycc(src.read(p + uint2(0, dy)).rgb);
+        float3 odd = ycc(src.read(p + uint2(1, dy)).rgb);
+        luma.write(float4(even.x), p + uint2(0, dy));
+        luma.write(float4(odd.x), p + uint2(1, dy));
+        luma.write(float4(odd.y), uint2(gid.x, h + p.y + dy));
+        luma.write(float4(odd.z), uint2(w / 2 + gid.x, h + p.y + dy));
+        chroma.write(float4(even.y, even.z, 0.0, 0.0), uint2(gid.x, dy * (h / 2) + gid.y));
+    }
 }
 "#;
 
@@ -122,7 +127,7 @@ impl Packer {
     }
 
     /// Packs `src` (BGRA, `w × h`) into `dst` (NV12, `w × h` for Fast or
-    /// `2w × 2h` for Sharp). `done` runs on a Metal thread when the GPU is
+    /// `w × 2h` for Sharp). `done` runs on a Metal thread when the GPU is
     /// finished with both buffers.
     pub fn pack(
         &self,
@@ -134,7 +139,7 @@ impl Packer {
         done: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<()> {
         let (dw, dh) = match mode {
-            VideoMode::Sharp => (w * 2, h * 2),
+            VideoMode::Sharp => (w, h * 2),
             VideoMode::Fast => (w, h),
         };
         let s = self.texture(src, MTLPixelFormat::BGRA8Unorm, w, h, 0)?;
@@ -142,10 +147,12 @@ impl Packer {
         let c = self.texture(dst, MTLPixelFormat::RG8Unorm, dw / 2, dh / 2, 1)?;
         let cb = self.queue.commandBuffer().context("Metal command buffer")?;
         let enc = cb.computeCommandEncoder().context("Metal compute encoder")?;
-        let (pso, grid) = match mode {
-            VideoMode::Sharp => (&self.sharp, (w, h)),
-            VideoMode::Fast => (&self.fast, (dw / 2, dh / 2)),
+        // Both kernels take one thread per 2x2 source block.
+        let pso = match mode {
+            VideoMode::Sharp => &self.sharp,
+            VideoMode::Fast => &self.fast,
         };
+        let grid = (w / 2, h / 2);
         enc.setComputePipelineState(pso);
         unsafe {
             enc.setTexture_atIndex(Some(&s.1), 0);

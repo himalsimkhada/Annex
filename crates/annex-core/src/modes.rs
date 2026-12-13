@@ -11,7 +11,7 @@ pub const MIN_KBPS: u32 = 15_000;
 pub const MAX_KBPS: u32 = 150_000;
 
 /// Encoder throughput available for all streams, in encoded megapixels per
-/// second. Sharp costs 4× its picture size (it encodes 2W×2H).
+/// second. Sharp costs 2× its picture size (it encodes W×2H).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EncoderBudget {
     pub mpx_per_sec: f64,
@@ -66,7 +66,7 @@ pub struct ModeAssignment {
 pub fn cost_mpx(w: u32, h: u32, mode: VideoMode) -> f64 {
     let px = w as f64 * h as f64 * 60.0 / 1e6;
     match mode {
-        VideoMode::Sharp => px * 4.0,
+        VideoMode::Sharp => px * 2.0,
         VideoMode::Fast => px,
     }
 }
@@ -97,7 +97,7 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
             Some(VideoMode::Fast) => (VideoMode::Fast, None),
             Some(VideoMode::Sharp) if !eligible => (
                 VideoMode::Fast,
-                Some(format!("Sharp needs a stream width of 1920 or less (this display is {})", m.stream_w)),
+                Some(format!("Sharp needs a stream width of 2560 or less (this display is {})", m.stream_w)),
             ),
             Some(VideoMode::Sharp) if m.force_fast => (
                 VideoMode::Sharp,
@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(a[0].mode, VideoMode::Sharp);
         assert!(a[0].warning.is_some());
         // Wide displays can't be Sharp at all.
-        let a = assign_modes(&[mon(1, 2580, 0, Some(VideoMode::Sharp))], &EncoderBudget::single_engine());
+        let a = assign_modes(&[mon(1, 3440, 0, Some(VideoMode::Sharp))], &EncoderBudget::single_engine());
         assert_eq!(a[0].mode, VideoMode::Fast);
         assert!(a[0].warning.is_some());
     }

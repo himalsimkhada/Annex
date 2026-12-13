@@ -190,7 +190,7 @@ impl MacBackend {
 
     fn new_pipe(&self, req: &StreamRequest, sink: FrameSink) -> anyhow::Result<Arc<Pipe>> {
         let (w, h) = match req.mode {
-            VideoMode::Sharp => (req.width * 2, req.height * 2),
+            VideoMode::Sharp => (req.width, req.height * 2),
             VideoMode::Fast => (req.width, req.height),
         };
         let encoder = Encoder::new(w, h, req.bitrate_kbps, sink)?;

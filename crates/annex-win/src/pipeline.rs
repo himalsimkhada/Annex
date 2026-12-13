@@ -368,7 +368,7 @@ impl Pipeline {
     fn draw(&mut self, frame: &GpuFrame) -> Result<()> {
         let Some(cfg) = self.stream.as_ref().map(|s| s.cfg.clone()) else { return Ok(()) };
         let (sw, sh) = (cfg.stream_w, cfg.stream_h);
-        let sharp = cfg.mode == VideoMode::Sharp && frame.width() == sw * 2;
+        let sharp = cfg.mode == VideoMode::Sharp && frame.width() == sw && frame.height() == sh * 2;
         let (pw, ph) = self.panel;
         unsafe { WaitForSingleObjectEx(self.swap.waitable, 50, true) };
 
@@ -403,7 +403,7 @@ impl Pipeline {
             ctx.RSSetViewports(Some(&[viewport(0, 0, sw, sh)]));
             ctx.PSSetShader(if sharp { &g.ps_sharp } else { &g.ps_fast }, None);
             ctx.PSSetShaderResources(0, Some(&[Some(vy), Some(vuv)]));
-            g.set_params(&Params { uv_scale, ..Default::default() });
+            g.set_params(&Params { uv_scale, src_size: [sw as f32, sh as f32], ..Default::default() });
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
 

@@ -1,9 +1,9 @@
 //! Resolution rule (spec 3.1).
 
 /// Streams are never taller than this.
-pub const MAX_STREAM_H: u32 = 1080;
-/// Sharp packs a W×H picture into 2W×2H; HEVC Level 5.1 tops out at 3840 wide.
-pub const SHARP_MAX_W: u32 = 1920;
+pub const MAX_STREAM_H: u32 = 1440;
+/// Sharp packs a W×H picture into W×2H (2560×2880 at most, within HEVC Level 5.1).
+pub const SHARP_MAX_W: u32 = 2560;
 
 pub fn round_to_even(v: f64) -> u32 {
     let r = (v / 2.0).round() * 2.0;
@@ -14,7 +14,7 @@ pub fn round_to_even(v: f64) -> u32 {
 ///
 /// ```
 /// use annex_core::stream_size;
-/// assert_eq!(stream_size(3440, 1440), (2580, 1080));
+/// assert_eq!(stream_size(3440, 1440), (3440, 1440));
 /// ```
 pub fn stream_size(native_w: u32, native_h: u32) -> (u32, u32) {
     let native_w = native_w.max(2);
@@ -64,12 +64,12 @@ mod tests {
     fn spec_examples() {
         assert_eq!(stream_size(1920, 1080), (1920, 1080));
         assert_eq!(stream_size(1366, 768), (1366, 768));
-        assert_eq!(stream_size(2560, 1440), (1920, 1080));
-        assert_eq!(stream_size(3440, 1440), (2580, 1080));
-        assert_eq!(stream_size(5120, 1440), (3840, 1080));
-        assert_eq!(stream_size(1920, 1200), (1728, 1080));
-        assert!(sharp_eligible(1920));
-        assert!(!sharp_eligible(2580));
+        assert_eq!(stream_size(2560, 1440), (2560, 1440));
+        assert_eq!(stream_size(3440, 1440), (3440, 1440));
+        assert_eq!(stream_size(5120, 1440), (5120, 1440));
+        assert_eq!(stream_size(1920, 1200), (1920, 1200));
+        assert!(sharp_eligible(2560));
+        assert!(!sharp_eligible(3440));
     }
 
     #[test]

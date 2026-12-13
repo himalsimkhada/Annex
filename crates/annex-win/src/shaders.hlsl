@@ -6,7 +6,7 @@
 cbuffer Params : register(b0)
 {
     float2 uv_scale;   // decoded picture size / decoder texture size
-    float2 src_size;   // bicubic: source size in texels
+    float2 src_size;   // bicubic and Sharp: picture size in pixels
     float4 rect;       // quad: left, top, right, bottom in clip space
 };
 
@@ -58,14 +58,25 @@ float4 ps_fast(VSOut i) : SV_Target
     return float4(ycc_to_rgb(texY.Sample(linearClamp, uv), texUV.Sample(linearClamp, uv)), 1.0);
 }
 
-// Sharp: the decoded frame is 2W x 2H. At an output pixel centre the luma UV
-// lands exactly between the four copies of that pixel's luma, so the bilinear
-// sample is their mean (which also averages codec noise). The chroma plane is
-// W x H, one sample per output pixel: point sample it.
+// Sharp: the decoded frame is W x 2H and holds exact 4:4:4 (layout:
+// annex-core pack.rs). The viewport is W x H, so SV_Position is the source
+// pixel. src_size is (W, H). Exact texel loads, no filtering.
 float4 ps_sharp(VSOut i) : SV_Target
 {
-    float2 uv = i.uv * uv_scale;
-    return float4(ycc_to_rgb(texY.Sample(linearClamp, uv), texUV.Sample(pointClamp, uv)), 1.0);
+    int2 p = int2(i.pos.xy);
+    int2 size = int2(src_size);
+    float y = texY.Load(int3(p, 0));
+    float2 c;
+    if (p.x & 1)
+    {
+        c.x = texY.Load(int3(p.x / 2, size.y + p.y, 0));
+        c.y = texY.Load(int3(size.x / 2 + p.x / 2, size.y + p.y, 0));
+    }
+    else
+    {
+        c = texUV.Load(int3(p.x / 2, (p.y & 1) * (size.y / 2) + p.y / 2, 0));
+    }
+    return float4(ycc_to_rgb(y, c), 1.0);
 }
 
 // Catmull-Rom bicubic upscale of an RGB texture.
