@@ -86,6 +86,18 @@ struct StreamView {
     fps_presented: f32,
     fps_target: u32,
     encoder_behind: bool,
+    /// Stages, ms: capture → pack → encode on the Mac, then the PC's.
+    /// Missing PC numbers are `None`.
+    capture_ms: f32,
+    pack_ms: f32,
+    network_ms: Option<f32>,
+    decode_ms: Option<f32>,
+    render_ms: Option<f32>,
+    frames_repaired: u32,
+    frames_lost: u32,
+    frames_skipped: u32,
+    queue_depth: u8,
+    send_mbps: f32,
     loss_percent: f32,
     encode_ms: f32,
     e2e_ms: Option<f32>,
@@ -123,6 +135,10 @@ struct View {
     hot: bool,
     /// A recent safety change Annex made on its own.
     alert: Option<String>,
+    /// "Wi-Fi (en0)", "Ethernet (en7)"… while connected.
+    link: Option<String>,
+    /// Round trip to the PC, ms.
+    rtt_ms: Option<f32>,
 }
 
 fn mode_str(m: VideoMode) -> &'static str {
@@ -212,6 +228,16 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 fps_presented: t.fps_presented,
                 fps_target: t.fps_target,
                 encoder_behind: t.encoder_behind,
+                capture_ms: t.capture_ms,
+                pack_ms: t.pack_ms,
+                network_ms: t.rx.as_ref().map(|r| r.network_ms).filter(|v| *v >= 0.0),
+                decode_ms: t.rx.as_ref().map(|r| r.decode_ms).filter(|v| *v >= 0.0),
+                render_ms: t.rx.as_ref().map(|r| r.render_ms).filter(|v| *v >= 0.0),
+                frames_repaired: t.rx.as_ref().map_or(0, |r| r.frames_repaired),
+                frames_lost: t.rx.as_ref().map_or(0, |r| r.frames_lost),
+                frames_skipped: t.rx.as_ref().map_or(0, |r| r.frames_skipped),
+                queue_depth: t.rx.as_ref().map_or(0, |r| r.queue_depth),
+                send_mbps: t.send_kbps as f32 / 1000.0,
                 loss_percent: t.loss_percent,
                 encode_ms: t.encode_ms,
                 e2e_ms: t.e2e_ms,
@@ -236,6 +262,8 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
         mac_name: annex_mac::host_name(),
         log_path: annex_mac::log_dir().join("annex.log").display().to_string(),
         hot: s.hot,
+        link: s.link.clone(),
+        rtt_ms: s.rtt_ms,
         alert: s.alert.filter(|_| s.alert_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))),
     }
 }
@@ -579,7 +607,9 @@ pub fn run() {
                 annex_mac::request_screen_recording();
             }
             let backend = annex_mac::MacBackend::new()?;
-            let engine = Engine::start(backend, EngineOptions::new(annex_mac::config_path(), annex_mac::host_name()))?;
+            let mut opts = EngineOptions::new(annex_mac::config_path(), annex_mac::host_name());
+            opts.link_probe = Some(annex_mac::link::link_type);
+            let engine = Engine::start(backend, opts)?;
             app.manage(AppState { engine: engine.clone() });
 
             popover::create(app.handle())?;

@@ -25,6 +25,10 @@ pub(crate) struct StreamMeters {
     pub dropped: u32,
     pub pack_ms: Mean,
     pub encode_ms: Mean,
+    /// Display time → packing starts: ScreenCaptureKit delivery, pacing and
+    /// any wait for the encoder (what's left of the sender's time after
+    /// packing and encoding).
+    pub capture_ms: Mean,
 }
 
 /// Shared between the engine and all sinks.
@@ -77,6 +81,8 @@ impl FrameSink {
             let m = meters.entry(self.stream_id).or_default();
             m.pack_ms.add(pack_ms);
             m.encode_ms.add(encode_ms);
+            let total_ms = captured_at.elapsed().as_secs_f64() * 1e3;
+            m.capture_ms.add((total_ms - pack_ms - encode_ms).max(0.0));
         }
         if !self.live.load(Ordering::Acquire) || !self.is_current() {
             return;

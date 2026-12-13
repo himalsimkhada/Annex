@@ -163,6 +163,12 @@ button, select { font: inherit; color: inherit; }
 .stats:empty { display: none; }
 .stats b { color: var(--text); font-weight: 600; }
 .stats .sep { opacity: .4; }
+.net { padding: 0 16px 10px 62px; font-size: 12px; color: var(--muted); }
+.net[hidden] { display: none; }
+.net summary { cursor: pointer; padding: 2px 0 6px; width: max-content; }
+.net-list { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; font-variant-numeric: tabular-nums; }
+.net-list dt { margin: 0; }
+.net-list dd { margin: 0; color: var(--text); }
 .live-tag {
   font-size: 10px; font-weight: 700; letter-spacing: .06em; color: var(--on-accent); background: var(--accent);
   border-radius: 3px; padding: 0 5px; margin-right: 4px; line-height: 16px;

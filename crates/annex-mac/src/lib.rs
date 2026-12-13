@@ -13,6 +13,7 @@ pub mod displays;
 #[cfg(target_os = "macos")]
 mod encode;
 #[cfg(target_os = "macos")]
+pub mod link;
 mod pack;
 #[cfg(target_os = "macos")]
 mod sys;

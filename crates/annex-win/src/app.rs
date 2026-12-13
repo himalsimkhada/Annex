@@ -1011,6 +1011,23 @@ impl App {
                         "mbps": (s.mbps * 10.0).round() / 10.0,
                         "loss": (s.loss_percent * 100.0).round() / 100.0,
                         "latency": s.latency_ms.map(|v| v.round()),
+                        "details": {
+                            "repaired": s.frames_repaired,
+                            "lost": s.frames_lost,
+                            "skipped": s.frames_skipped,
+                            "queue": s.queue_depth,
+                            "networkMs": s.network_ms.map(|v| (v * 10.0).round() / 10.0),
+                            "decodeMs": s.decode_ms.map(|v| (v * 10.0).round() / 10.0),
+                            "renderMs": s.render_ms.map(|v| (v * 10.0).round() / 10.0),
+                            "rttMs": s.rtt_ms.map(|v| (v * 10.0).round() / 10.0),
+                            "mac": s.sender.as_ref().map(|m| json!({
+                                "packMs": (m.pack_ms * 10.0).round() / 10.0,
+                                "encodeMs": (m.encode_ms * 10.0).round() / 10.0,
+                                "mbps": (m.bitrate_kbps as f64 / 100.0).round() / 10.0,
+                                "fec": m.fec_percent,
+                                "downgraded": m.downgraded,
+                            })),
+                        },
                     })),
                 })
             })

@@ -339,6 +339,7 @@ function renderDisplays(v) {
   }
   renderSettings(v, m);
   renderLive(v, m);
+  renderDetails(v, m);
 }
 
 const MODE_HELP = {
@@ -527,6 +528,59 @@ function renderLive(v, m) {
   }
 }
 
+// Capture → present, in order. The network share is what's left of the
+// end-to-end time after the stages either side measures.
+const STAGES = [
+  { key: 'capture', label: 'Capture' },
+  { key: 'pack', label: 'Pack' },
+  { key: 'encode', label: 'Encode' },
+  { key: 'network', label: 'Network, waits' },
+  { key: 'decode', label: 'Decode' },
+  { key: 'render', label: 'Show' },
+];
+
+function renderDetails(v, m) {
+  const p = monitorView(v, m);
+  const s = streamOf(v, m.id);
+  const live = !!(p.enabled && s && s.live);
+  showIf($('details-card'), live);
+  if (!live) return;
+  const known = {
+    capture: s.capture_ms,
+    pack: s.pack_ms,
+    encode: s.encode_ms,
+    decode: s.decode_ms,
+    render: s.render_ms,
+  };
+  const measured = Object.values(known).reduce((a, x) => a + (x ?? 0), 0);
+  known.network = s.e2e_ms != null ? Math.max(0, s.e2e_ms - measured) : null;
+  const total = s.e2e_ms ?? null;
+  const scale = Math.max(total ?? 0, ...Object.values(known).map((x) => x ?? 0), 1);
+  const box = $('d-stages');
+  if (!box.children.length) {
+    for (const st of STAGES) {
+      box.append(h('div', { class: 'stage-row', 'data-k': st.key },
+        h('span', { class: 'name' }, st.label),
+        h('span', { class: 'stage-bar', 'aria-hidden': 'true' }, h('i')),
+        h('span', { class: 'ms mono' }, '—')));
+    }
+  }
+  for (const st of STAGES) {
+    const row = box.querySelector(`[data-k="${st.key}"]`);
+    const ms = known[st.key];
+    setText(row.querySelector('.ms'), ms == null ? '—' : `${ms.toFixed(1)} ms`);
+    setStyle(row.querySelector('i'), 'width', `${ms == null ? 0 : Math.min(100, (ms / scale) * 100)}%`);
+  }
+  setText($('d-total'), total != null ? `≈ ${total.toFixed(0)} ms total` : '');
+  setText($('d-link'), v.link || '—');
+  setText($('d-rtt'), v.rtt_ms != null ? `${v.rtt_ms.toFixed(1)} ms` : '—');
+  setText($('d-send'), `${s.send_mbps.toFixed(1)} Mbps (target ${s.bitrate_mbps.toFixed(0)})`);
+  setText($('d-loss'), `${s.loss_percent.toFixed(2)} %`);
+  setText($('d-frames'), `${s.frames_repaired} · ${s.frames_lost} · ${s.frames_skipped} per second`);
+  setText($('d-fec'), `${s.fec_percent} % extra packets`);
+  setText($('d-transfer'), `${s.network_ms != null ? `${s.network_ms.toFixed(1)} ms` : '—'} · ${s.queue_depth} frames`);
+}
+
 // ---------- Connection ----------
 
 function renderConnection(v, t) {
@@ -538,6 +592,8 @@ function renderConnection(v, t) {
   setText($('c-hevc'), !connected ? '—' : v.receiver_hevc_ok ? 'Supported by the PC’s graphics' : 'Not reported by the PC’s driver');
   setText($('c-addr'), v.address || '—');
   setText($('c-ports'), v.ports || '—');
+  setText($('c-link'), connected && v.link ? v.link : '—');
+  setText($('c-rtt'), connected && v.rtt_ms != null ? `${v.rtt_ms.toFixed(1)} ms` : '—');
   tweenText($('l-mbps'), t.mbps);
   tweenText($('l-ms'), t.ms);
   tweenText($('l-loss'), t.loss, 2);

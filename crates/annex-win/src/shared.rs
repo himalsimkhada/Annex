@@ -43,6 +43,16 @@ pub struct LiveStats {
     pub mbps: f64,
     pub loss_percent: f64,
     pub latency_ms: Option<f64>,
+    // What the stats overlay shows, for the window's details.
+    pub frames_repaired: u64,
+    pub frames_lost: u64,
+    pub frames_skipped: u64,
+    pub queue_depth: u8,
+    pub network_ms: Option<f64>,
+    pub decode_ms: Option<f64>,
+    pub render_ms: Option<f64>,
+    pub rtt_ms: Option<f64>,
+    pub sender: Option<SenderStreamStats>,
 }
 
 pub struct Pairing {
@@ -188,6 +198,7 @@ impl Shared {
 
     /// The numbers the Annex window shows for a stream.
     pub fn live_stats(&self, stream_id: u8) -> Option<LiveStats> {
+        let rtt_ms = self.clock.lock().unwrap().rtt_us().map(|us| us as f64 / 1000.0);
         let b = self.board.lock().unwrap();
         let e = b.get(&stream_id)?;
         Some(LiveStats {
@@ -195,6 +206,15 @@ impl Shared {
             mbps: e.net.bytes as f64 * 8.0 / 1e6,
             loss_percent: e.net.loss_ratio() * 100.0,
             latency_ms: e.e2e_ms,
+            frames_repaired: e.net.frames_repaired,
+            frames_lost: e.net.frames_lost,
+            frames_skipped: e.net.frames_skipped,
+            queue_depth: e.queue_depth,
+            network_ms: e.network_ms,
+            decode_ms: e.decode_ms,
+            render_ms: e.render_ms,
+            rtt_ms,
+            sender: e.sender.clone(),
         })
     }
 

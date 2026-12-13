@@ -96,6 +96,12 @@ h1, h2, p { margin: 0; }
   font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; transition: color .3s ease; }
 .seg button:hover, .seg button[aria-pressed="true"] { color: #fff; }
 .seg button:disabled { opacity: .35; cursor: default; }
+.stages { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 16px; }
+.stage-row { display: grid; grid-template-columns: 104px 1fr 64px; align-items: center; gap: 12px; font-size: 13px; }
+.stage-row .name { color: var(--muted); }
+.stage-row .ms { text-align: right; }
+.stage-bar { height: 6px; border-radius: 3px; background: var(--well); overflow: hidden; }
+.stage-bar i { display: block; height: 100%; border-radius: 3px; background: var(--text); transition: width .6s ease; }
 
 select { height: 40px; padding: 0 12px; border-radius: 10px; background: var(--well); border: 1px solid var(--line-strong); }
 

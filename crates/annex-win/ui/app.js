@@ -187,6 +187,8 @@ function monitorCard(m) {
   const name = el("b");
   const meta = el("small");
   const stats = el("div", { class: "stats" });
+  const netList = el("dl", { class: "net-list" });
+  const net = el("details", { class: "net", hidden: true }, el("summary", { text: "Details" }), netList);
   const glyph = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   glyph.setAttribute("viewBox", "0 0 34 26");
   glyph.setAttribute("class", "mon-glyph");
@@ -200,8 +202,8 @@ function monitorCard(m) {
       el("div", { class: "mon-settings" },
         el("div", { class: "field" }, el("span", { text: "Mode", "aria-hidden": "true" }), seg),
         el("label", { class: "field grow" }, "Source", source)),
-      stats)));
-  return { root, toggle, seg, thumb, source, name, meta, stats };
+      stats, net)));
+  return { root, toggle, seg, thumb, source, name, meta, stats, net, netList };
 }
 
 function placeThumb(c, mode) {
@@ -254,6 +256,32 @@ function updateCard(c, m, s) {
   } else {
     c.stats.replaceChildren();
   }
+  renderNet(c, sm ? st : null);
+}
+
+// The stats overlay's numbers (Ctrl+Shift+F12), in the window.
+function renderNet(c, st) {
+  const d = st && st.details;
+  c.net.hidden = !d;
+  if (!d) return;
+  const ms = (v) => (v == null ? "–" : `${v.toFixed(1)} ms`);
+  const rows = [
+    ["Loss", `${st.loss.toFixed(2)} %`],
+    ["Frames repaired · lost · skipped", `${d.repaired} · ${d.lost} · ${d.skipped} per second`],
+    ["Frame transfer", ms(d.networkMs)],
+    ["Decode · show", `${ms(d.decodeMs)} · ${ms(d.renderMs)}`],
+    ["Queue", `${d.queue} frames`],
+    ["Round trip", ms(d.rttMs)],
+    ["Capture → show", st.latency == null ? "–" : `≈ ${st.latency} ms`],
+  ];
+  if (d.mac) {
+    rows.push(["Mac pack · encode", `${ms(d.mac.packMs)} · ${ms(d.mac.encodeMs)}`]);
+    rows.push(["Mac sending", `${d.mac.mbps.toFixed(1)} Mbps · FEC ${d.mac.fec} %${d.mac.downgraded ? " · lowered to Fast" : ""}`]);
+  }
+  const sig = JSON.stringify(rows);
+  if (c.netList.dataset.sig === sig) return;
+  c.netList.dataset.sig = sig;
+  c.netList.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]));
 }
 
 function renderMonitors(s) {

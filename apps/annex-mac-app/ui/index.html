@@ -235,6 +235,26 @@
             <button class="solid" id="turn-on">Turn on</button>
           </div>
         </section>
+
+        <section class="card rise" id="details-card" aria-labelledby="details-h" style="animation-delay: .1s" hidden>
+          <div class="card-head">
+            <div class="grow">
+              <h2 id="details-h">Details</h2>
+              <div class="small muted">Where the time goes, last second</div>
+            </div>
+            <span class="mono small" id="d-total"></span>
+          </div>
+          <div class="stages" id="d-stages"></div>
+          <dl class="facts">
+            <div><dt>Link</dt><dd id="d-link"></dd></div>
+            <div><dt>Round trip</dt><dd class="mono" id="d-rtt"></dd></div>
+            <div><dt>Sending</dt><dd class="mono" id="d-send"></dd></div>
+            <div><dt>Packet loss</dt><dd class="mono" id="d-loss"></dd></div>
+            <div><dt>Frames repaired · lost · skipped</dt><dd class="mono" id="d-frames"></dd></div>
+            <div><dt>Error correction</dt><dd class="mono" id="d-fec"></dd></div>
+            <div><dt>Frame transfer · PC queue</dt><dd class="mono" id="d-transfer"></dd></div>
+          </dl>
+        </section>
       </div>
     </div>
 
@@ -256,6 +276,8 @@
           <div><dt>Encryption</dt><dd>On, for everything on the wire</dd></div>
           <div><dt>Address</dt><dd class="mono selectable" id="c-addr"></dd></div>
           <div><dt>Ports</dt><dd class="mono" id="c-ports"></dd></div>
+          <div><dt>Link</dt><dd id="c-link"></dd></div>
+          <div><dt>Round trip</dt><dd class="mono" id="c-rtt"></dd></div>
         </dl>
       </section>
       <section class="card link-card rise" aria-labelledby="link-h" style="animation-delay: .06s">

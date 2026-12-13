@@ -62,11 +62,14 @@ pub struct EngineOptions {
     pub manual_receiver: Option<SocketAddr>,
     /// Video port for `manual_receiver`.
     pub manual_video_port: u16,
+    /// Names the kind of link ("Wi-Fi", "Ethernet"…) that reaches an
+    /// address. Runs off the engine thread; may block briefly.
+    pub link_probe: Option<fn(IpAddr) -> Option<String>>,
 }
 
 impl EngineOptions {
     pub fn new(config_path: PathBuf, host_name: String) -> Self {
-        EngineOptions { config_path, host_name, manual_receiver: None, manual_video_port: DEFAULT_VIDEO_PORT }
+        EngineOptions { config_path, host_name, manual_receiver: None, manual_video_port: DEFAULT_VIDEO_PORT, link_probe: None }
     }
 }
 
@@ -112,6 +115,13 @@ pub struct StreamStatus {
     pub fps_presented: f32,
     /// The frame rate the stream runs at.
     pub fps_target: u32,
+    /// Sender stages, ms (per-second means).
+    pub capture_ms: f32,
+    pub pack_ms: f32,
+    /// Measured send rate (video and FEC), last second.
+    pub send_kbps: u32,
+    /// What the PC reports for this stream, last second.
+    pub rx: Option<ReceiverStreamStats>,
     /// The encoder has been skipping frames for a few seconds: it can't
     /// keep this frame rate at this size.
     pub encoder_behind: bool,
@@ -155,6 +165,10 @@ pub struct Status {
     /// While the PC is gone, when its displays are unplugged.
     #[serde(skip)]
     pub grace_until: Option<Instant>,
+    /// Kind of link to the PC ("Wi-Fi", "Ethernet"…), when known.
+    pub link: Option<String>,
+    /// Control-channel round trip to the PC, ms (mean of recent pings).
+    pub rtt_ms: Option<f32>,
     /// The PC's control and video addresses while connected.
     pub peer_addr: Option<SocketAddr>,
     pub video_addr: Option<SocketAddr>,
@@ -180,6 +194,8 @@ impl Default for Status {
             hot: false,
             alert: None,
             alert_at: None,
+            link: None,
+            rtt_ms: None,
             pairing: PairingState::Idle,
             message: None,
             grace_until: None,
@@ -206,6 +222,9 @@ enum Ev {
     Ctl { session: u64, msg: ControlMsg },
     Closed { session: u64, error: Option<String> },
     Paired(Result<PeerIdentity, String>),
+    /// Round trip of one of our clock pings, µs.
+    Rtt { session: u64, us: u64 },
+    Link { session: u64, name: Option<String> },
 }
 
 /// Handle for the UI. Cheap to clone.
@@ -307,6 +326,9 @@ struct Stream {
     encode_ms: f32,
     /// Seconds in a row the encoder skipped frames (any mode).
     behind_secs: u32,
+    capture_ms: f32,
+    pack_ms: f32,
+    send_kbps: u32,
     slow_secs: u32,
     cursor_seq: u32,
     /// The PC has shown a frame since the stream (re)started.
@@ -351,6 +373,8 @@ pub struct Engine<B: Backend> {
     start_failed: Vec<(u64, String)>,
     hot: bool,
     cool_secs: u32,
+    /// Recent ping round trips, µs.
+    rtts: VecDeque<u64>,
     /// Seconds since start, for periodic stats in the log.
     seconds: u64,
     shapes: VecDeque<CursorShape>,
@@ -423,6 +447,7 @@ impl<B: Backend> Engine<B> {
             start_failed: Vec::new(),
             hot: false,
             cool_secs: 0,
+            rtts: VecDeque::new(),
             seconds: 0,
             shapes: VecDeque::new(),
             last_cursor: HashMap::new(),
@@ -501,6 +526,7 @@ impl<B: Backend> Engine<B> {
         st.pictures = self.monitors.iter().map(|m| (m.id, self.cfg.picture(m.id))).collect();
         st.trying = self.cfg.trying.iter().filter_map(|id| id.parse().ok()).collect();
         st.hot = self.hot;
+        st.rtt_ms = (!self.rtts.is_empty()).then(|| self.rtts.iter().sum::<u64>() as f32 / self.rtts.len() as f32 / 1000.0);
         st.grace_until = self.grace_until.filter(|_| self.session.is_none() && !self.streams.is_empty());
         st.peer_addr = self.session.as_ref().and_then(|s| s.socket.peer_addr().ok());
         st.video_addr = self.session.as_ref().map(|s| s.video);
@@ -525,6 +551,10 @@ impl<B: Backend> Engine<B> {
                     fec_percent: s.abr.fec_percent(),
                     fps_sent: s.fps_sent,
                     fps_target: s.req.fps,
+                    capture_ms: s.capture_ms,
+                    pack_ms: s.pack_ms,
+                    send_kbps: s.send_kbps,
+                    rx: s.rx.clone().filter(|_| s.live.load(Ordering::Relaxed)),
                     encoder_behind: s.behind_secs >= SLOW_SECS,
                     fps_presented: rx.map(|r| r.frames_presented as f32).unwrap_or(0.0),
                     loss_percent: if got + lost > 0.0 { lost * 100.0 / (got + lost) } else { 0.0 },
@@ -733,6 +763,22 @@ impl<B: Backend> Engine<B> {
                     self.grace_until = Some(Instant::now() + GRACE);
                 }
             }
+            Ev::Rtt { session, us } => {
+                if self.session.as_ref().map(|s| s.id) == Some(session) {
+                    if self.rtts.len() == 5 {
+                        self.rtts.pop_front();
+                    }
+                    self.rtts.push_back(us);
+                }
+                // Shown with the next once-a-second publish.
+                return;
+            }
+            Ev::Link { session, name } => {
+                if self.session.as_ref().map(|s| s.id) == Some(session) {
+                    tracing::info!(link = name.as_deref().unwrap_or("unknown"), "link to the PC");
+                    self.st.link = name;
+                }
+            }
             Ev::Paired(r) => match r {
                 Ok(peer) => {
                     tracing::info!(peer = %peer.name, "paired");
@@ -791,6 +837,11 @@ impl<B: Backend> Engine<B> {
                         let _ = pong.send(ControlMsg::ClockPong { t1, t2: t, t3: t });
                     }
                     Ok(ControlMsg::Heartbeat) => {}
+                    Ok(ControlMsg::ClockPong { t1, t2, t3 }) => {
+                        let t4 = us_since(epoch, Instant::now());
+                        let us = t4.saturating_sub(t1).saturating_sub(t3.saturating_sub(t2));
+                        let _ = ev.send(Ev::Rtt { session: id, us });
+                    }
                     Ok(msg) => {
                         let bye = matches!(msg, ControlMsg::Bye);
                         if ev.send(Ev::Ctl { session: id, msg }).is_err() || bye {
@@ -813,6 +864,16 @@ impl<B: Backend> Engine<B> {
             writer: Some(writer_thread),
         });
         self.grace_until = None;
+        if let (Some(probe), Some(peer)) =
+            (self.opts.link_probe, self.session.as_ref().and_then(|s| s.socket.peer_addr().ok()))
+        {
+            let ev = self.ev_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("annex-link".into())
+                .spawn(move || {
+                    let _ = ev.send(Ev::Link { session: id, name: probe(peer.ip()) });
+                });
+        }
         self.force_fast.clear();
         self.send(ControlMsg::Hello(Hello {
             proto_version: PROTO_VERSION,
@@ -849,6 +910,8 @@ impl<B: Backend> Engine<B> {
             st.live.store(false, Ordering::Release);
         }
         self.st.receiver_gpu = None;
+        self.st.link = None;
+        self.rtts.clear();
     }
 
     fn send(&self, msg: ControlMsg) {
@@ -1042,6 +1105,9 @@ impl<B: Backend> Engine<B> {
                             rx: None,
                             fps_sent: 0.0,
                             behind_secs: 0,
+                            capture_ms: 0.0,
+                            pack_ms: 0.0,
+                            send_kbps: 0,
                             encode_ms: 0.0,
                             slow_secs: 0,
                             cursor_seq: 0,
@@ -1365,6 +1431,9 @@ impl<B: Backend> Engine<B> {
             let m = meters.entry(s.stream_id).or_default();
             let encode = m.encode_ms.take();
             let pack = m.pack_ms.take();
+            s.capture_ms = m.capture_ms.take().unwrap_or(0.0) as f32;
+            s.pack_ms = pack.unwrap_or(0.0) as f32;
+            s.send_kbps = (bytes.get(&s.stream_id).copied().unwrap_or(0) * 8 / 1000) as u32;
             s.fps_sent = m.sent as f32;
             s.encode_ms = encode.unwrap_or(0.0) as f32;
             if log_stats {
@@ -1426,6 +1495,10 @@ impl<B: Backend> Engine<B> {
         }
         if !report.is_empty() {
             self.send(ControlMsg::SenderStats(report));
+        }
+        // Our own round trip to the PC (the PC answers pings as we answer its).
+        if self.session.is_some() {
+            self.send(ControlMsg::ClockPing { t1: us_since(self.sink.epoch, Instant::now()) });
         }
         // Repeat the cursor position so a lost packet doesn't leave it stale.
         let positions: Vec<CursorPos> = self.last_cursor.values().copied().collect();
