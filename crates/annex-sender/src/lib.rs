@@ -34,6 +34,9 @@ pub struct StreamRequest {
     pub height: u32,
     pub mode: VideoMode,
     pub bitrate_kbps: u32,
+    /// Virtual display renders at twice the pixels and is scaled down for
+    /// the stream (Extend and matched Mirror only).
+    pub hidpi: bool,
 }
 
 /// Platform part of the sender. Called from the engine thread only.
@@ -57,6 +60,11 @@ pub trait Backend: Send + 'static {
 
     /// Client-side cursor on or off (off = draw the cursor into the video).
     fn set_client_cursor(&mut self, _on: bool, _sink: Option<CursorSink>) {}
+
+    /// The OS reports serious or critical heat.
+    fn thermal_serious(&mut self) -> bool {
+        false
+    }
 
     /// Chip / machine name for `Hello`.
     fn machine_name(&self) -> String;

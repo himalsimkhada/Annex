@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use annex_core::abr::AbrController;
-use annex_core::config::{self, SenderConfig};
+use annex_core::config::{self, PictureSetting, SenderConfig};
 use annex_core::modes::{EncoderBudget, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes};
-use annex_core::resolution::{fit_within, stream_size};
+use annex_core::resolution::{ResolutionPref, fit_within, stream_size_for};
 use annex_core::stats::us_since;
 use annex_proto::control::{
     ControlMsg, CursorShape, Hello, MacDisplay, ModePref, MonitorInfo, ReceiverStreamStats, SenderStreamStats,
@@ -44,6 +44,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const SLOW_ENCODE_MS: f64 = 33.0;
 const SLOW_SECS: u32 = 3;
 const MAX_SHAPES: usize = 32;
+/// A new resolution or HiDPI setting is kept once the PC has shown its
+/// picture for this many seconds in a row.
+const TRIAL_OK_SECS: u32 = 10;
+/// ... and dropped for the last one that worked if that hasn't happened by then.
+const TRIAL_TIMEOUT: Duration = Duration::from_secs(40);
+/// How long the Mac must stay below "serious" heat before Sharp comes back.
+const COOL_SECS: u32 = 60;
 
 pub struct EngineOptions {
     pub config_path: PathBuf,
@@ -125,6 +132,16 @@ pub struct Status {
     /// Monitors with a bitrate picked by the user (Mac-side setting), in
     /// kbit/s. Missing monitors are automatic.
     pub bitrate_prefs: BTreeMap<u64, u32>,
+    /// Resolution and HiDPI per monitor (Mac-side settings).
+    pub pictures: BTreeMap<u64, PictureSetting>,
+    /// Monitors trying a picture setting that hasn't shown on the PC yet.
+    pub trying: Vec<u64>,
+    /// The Mac reports serious heat; Sharp displays run as Fast.
+    pub hot: bool,
+    /// A safety change Annex made on its own (a setting undone, heat), and when.
+    pub alert: Option<String>,
+    #[serde(skip)]
+    pub alert_at: Option<Instant>,
     pub pairing: PairingState,
     /// Last thing worth telling the user.
     pub message: Option<String>,
@@ -151,6 +168,11 @@ impl Default for Status {
             client_cursor: true,
             mirror_match: Vec::new(),
             bitrate_prefs: BTreeMap::new(),
+            pictures: BTreeMap::new(),
+            trying: Vec::new(),
+            hot: false,
+            alert: None,
+            alert_at: None,
             pairing: PairingState::Idle,
             message: None,
             grace_until: None,
@@ -167,6 +189,7 @@ enum Cmd {
     SetClientCursor(bool),
     SetMirrorMatch { monitor_id: u64, on: bool },
     SetBitrate { monitor_id: u64, kbps: Option<u32> },
+    SetPicture { monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool> },
     Shutdown(Sender<()>),
 }
 
@@ -235,6 +258,14 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::SetBitrate { monitor_id, kbps });
     }
 
+    /// Stream resolution and HiDPI for a monitor. A setting that hasn't
+    /// worked before is tried: if the PC doesn't show its picture within
+    /// [`TRIAL_TIMEOUT`], or Annex stops meanwhile, the monitor goes back to
+    /// the last setting that worked.
+    pub fn set_picture(&self, monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>) {
+        let _ = self.cmd.send(Cmd::SetPicture { monitor_id, resolution, hidpi });
+    }
+
     /// Tells the PC goodbye and unplugs every display. Blocks up to a second.
     pub fn shutdown(&self) {
         let (tx, rx) = bounded(1);
@@ -268,6 +299,8 @@ struct Stream {
     encode_ms: f32,
     slow_secs: u32,
     cursor_seq: u32,
+    /// The PC has shown a frame since the stream (re)started.
+    shown: bool,
 }
 
 pub struct Engine<B: Backend> {
@@ -301,6 +334,13 @@ pub struct Engine<B: Backend> {
     mac_displays: Vec<MacDisplay>,
     streams: BTreeMap<u64, Stream>,
     force_fast: HashSet<u64>,
+    /// Monitors trying a new picture setting: when the trial began and how
+    /// many seconds in a row the picture has shown since.
+    trials: HashMap<u64, (Instant, u32)>,
+    /// Monitors whose stream failed to start, with the reason.
+    start_failed: Vec<(u64, String)>,
+    hot: bool,
+    cool_secs: u32,
     /// Seconds since start, for periodic stats in the log.
     seconds: u64,
     shapes: VecDeque<CursorShape>,
@@ -369,6 +409,10 @@ impl<B: Backend> Engine<B> {
             mac_displays: Vec::new(),
             streams: BTreeMap::new(),
             force_fast: HashSet::new(),
+            trials: HashMap::new(),
+            start_failed: Vec::new(),
+            hot: false,
+            cool_secs: 0,
             seconds: 0,
             shapes: VecDeque::new(),
             last_cursor: HashMap::new(),
@@ -385,6 +429,7 @@ impl<B: Backend> Engine<B> {
         if self.cfg.client_cursor {
             self.backend.set_client_cursor(true, Some(CursorSink { tx: self.cursor_tx.clone() }));
         }
+        self.recover_interrupted_trials();
         self.mac_displays = self.backend.mac_displays();
         let fast = tick(Duration::from_millis(100));
         let second = tick(Duration::from_secs(1));
@@ -443,6 +488,9 @@ impl<B: Backend> Engine<B> {
         st.client_cursor = self.cfg.client_cursor;
         st.mirror_match = self.cfg.mirror_match.iter().filter_map(|id| id.parse().ok()).collect();
         st.bitrate_prefs = self.cfg.bitrate_kbps.iter().filter_map(|(id, k)| Some((id.parse().ok()?, *k))).collect();
+        st.pictures = self.monitors.iter().map(|m| (m.id, self.cfg.picture(m.id))).collect();
+        st.trying = self.cfg.trying.iter().filter_map(|id| id.parse().ok()).collect();
+        st.hot = self.hot;
         st.grace_until = self.grace_until.filter(|_| self.session.is_none() && !self.streams.is_empty());
         st.peer_addr = self.session.as_ref().and_then(|s| s.socket.peer_addr().ok());
         st.video_addr = self.session.as_ref().map(|s| s.video);
@@ -492,6 +540,14 @@ impl<B: Backend> Engine<B> {
         self.st.message = Some(msg);
     }
 
+    /// A note the UI shows prominently for a while.
+    fn alert(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.note(msg.clone());
+        self.st.alert = Some(msg);
+        self.st.alert_at = Some(Instant::now());
+    }
+
     fn save_config(&mut self) {
         if let Err(e) = config::save(&self.opts.config_path, &self.cfg) {
             tracing::error!("saving config: {e}");
@@ -539,6 +595,22 @@ impl<B: Backend> Engine<B> {
                 };
                 if changed {
                     tracing::info!(monitor = monitor_id, kbps = ?kbps, "bitrate setting changed");
+                    self.save_config();
+                    self.reconcile();
+                }
+            }
+            Cmd::SetPicture { monitor_id, resolution, hidpi } => {
+                let before = self.cfg.picture(monitor_id);
+                let mut p = before;
+                if let Some(r) = resolution {
+                    p.resolution = r;
+                }
+                if let Some(h) = hidpi {
+                    p.hidpi = h;
+                }
+                if p != before {
+                    tracing::info!(monitor = monitor_id, resolution = p.resolution.as_str(), hidpi = p.hidpi, "picture setting changed");
+                    self.cfg.set_picture(monitor_id, p);
                     self.save_config();
                     self.reconcile();
                 }
@@ -821,6 +893,7 @@ impl<B: Backend> Engine<B> {
                     self.fec.set(s.stream_id, fec);
                 }
             }
+            s.shown |= r.frames_presented > 0;
             s.rx = Some(r);
         }
     }
@@ -831,7 +904,7 @@ impl<B: Backend> Engine<B> {
     /// `matched` collects the Mac displays already matched to a monitor's
     /// shape: a display can take only one shape at a time.
     fn picture_for(&self, m: &MonitorInfo, matched: &mut HashSet<String>) -> Picture {
-        let (w, h) = stream_size(m.native_w, m.native_h);
+        let (w, h) = stream_size_for(m.native_w, m.native_h, self.cfg.picture(m.id).resolution);
         if let SourcePref::Mirror { display_uuid } = &m.source {
             if let Some(d) = self.mac_displays.iter().find(|d| &d.uuid == display_uuid) {
                 let source = StreamSource::Mirror { display_uuid: display_uuid.clone() };
@@ -870,8 +943,9 @@ impl<B: Backend> Engine<B> {
                 stream_w: p.width,
                 stream_h: p.height,
                 priority: m.priority,
-                pinned: m.pinned_mode.pinned(),
-                force_fast: self.force_fast.contains(&m.id),
+                // While the Mac is hot, even a Sharp pin runs as Fast.
+                pinned: m.pinned_mode.pinned().filter(|p| !self.hot || *p == VideoMode::Fast),
+                force_fast: self.hot || self.force_fast.contains(&m.id),
             })
             .collect();
         let assigned = assign_modes(&demands, &self.budget);
@@ -889,6 +963,11 @@ impl<B: Backend> Engine<B> {
             let slot = self.cfg.slot_for(m.id);
             slots_changed |= self.cfg.slots.len() != before;
             let kbps = self.bitrate_for(m.id, a.bitrate_kbps);
+            // Written down before anything is created, so a crash while
+            // trying it is undone on the next start.
+            self.begin_trial(m.id);
+            // Only virtual displays have a HiDPI setting.
+            let hidpi = self.cfg.picture(m.id).hidpi && (p.match_mirror || p.source == StreamSource::Extend);
             let req = StreamRequest {
                 stream_id: 0,
                 monitor_id: m.id,
@@ -901,6 +980,7 @@ impl<B: Backend> Engine<B> {
                 height: p.height,
                 mode: a.mode,
                 bitrate_kbps: kbps,
+                hidpi,
             };
             let warning = a.warning.clone().or(p.note);
             match self.streams.get_mut(&m.id) {
@@ -946,6 +1026,7 @@ impl<B: Backend> Engine<B> {
                             encode_ms: 0.0,
                             slow_secs: 0,
                             cursor_seq: 0,
+                            shown: false,
                         },
                     );
                     self.restart_stream(m.id);
@@ -956,6 +1037,117 @@ impl<B: Backend> Engine<B> {
             self.save_config();
         }
         self.publish();
+    }
+
+    // ----- safety -------------------------------------------------------
+
+    /// A previous run stopped while trying a picture setting (it may have
+    /// crashed or hung the display system): go back to what worked.
+    fn recover_interrupted_trials(&mut self) {
+        if self.cfg.trying.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.cfg.trying);
+        for id in keys.iter().filter_map(|k| k.parse::<u64>().ok()) {
+            let good = self.cfg.confirmed_picture(id);
+            tracing::warn!(monitor = id, resolution = good.resolution.as_str(), hidpi = good.hidpi, "undoing an untried picture setting");
+            self.cfg.set_picture(id, good);
+        }
+        self.save_config();
+        self.alert("Annex stopped while trying a new resolution or HiDPI setting, so it went back to the last one that worked");
+    }
+
+    /// Starts a trial when a monitor's picture setting hasn't worked before.
+    fn begin_trial(&mut self, monitor_id: u64) {
+        let key = monitor_id.to_string();
+        if self.cfg.picture(monitor_id) == self.cfg.confirmed_picture(monitor_id) {
+            self.trials.remove(&monitor_id);
+            if self.cfg.trying.remove(&key) {
+                self.save_config();
+            }
+            return;
+        }
+        self.trials.entry(monitor_id).or_insert((Instant::now(), 0));
+        if self.cfg.trying.insert(key) {
+            tracing::info!(monitor = monitor_id, "trying a new picture setting");
+            self.save_config();
+        }
+    }
+
+    /// Once a second: keeps settings that have shown on the PC, undoes ones
+    /// that failed to start or never showed.
+    fn check_trials(&mut self) {
+        for (id, why) in std::mem::take(&mut self.start_failed) {
+            self.revert_trial(id, &format!("the display could not start: {why}"));
+        }
+        if self.session.is_none() {
+            // Waiting for the PC is not the setting's fault.
+            for t in self.trials.values_mut() {
+                *t = (Instant::now(), 0);
+            }
+            return;
+        }
+        let ids: Vec<u64> = self.trials.keys().copied().collect();
+        for id in ids {
+            let showing = self.streams.get(&id).is_some_and(|s| s.live.load(Ordering::Relaxed) && s.shown);
+            let Some((since, ok)) = self.trials.get_mut(&id) else { continue };
+            *ok = if showing { *ok + 1 } else { 0 };
+            if *ok >= TRIAL_OK_SECS {
+                self.trials.remove(&id);
+                let p = self.cfg.picture(id);
+                self.cfg.confirmed.insert(id.to_string(), p);
+                self.cfg.trying.remove(&id.to_string());
+                self.save_config();
+                tracing::info!(monitor = id, resolution = p.resolution.as_str(), hidpi = p.hidpi, "picture setting works");
+            } else if since.elapsed() > TRIAL_TIMEOUT {
+                self.revert_trial(id, "the PC showed no picture with it");
+            }
+        }
+    }
+
+    fn revert_trial(&mut self, monitor_id: u64, why: &str) {
+        self.trials.remove(&monitor_id);
+        if !self.cfg.trying.remove(&monitor_id.to_string()) {
+            return;
+        }
+        let tried = self.cfg.picture(monitor_id);
+        let good = self.cfg.confirmed_picture(monitor_id);
+        self.cfg.set_picture(monitor_id, good);
+        self.save_config();
+        let name = self.monitors.iter().find(|m| m.id == monitor_id).map_or("A monitor", |m| m.name.as_str()).to_string();
+        tracing::warn!(monitor = monitor_id, tried = tried.resolution.as_str(), "picture setting failed: {why}");
+        self.alert(format!(
+            "{name}: {} didn't work ({why}), so it's back to {}",
+            describe(tried),
+            describe(good)
+        ));
+        if tried != good {
+            self.reconcile();
+        }
+    }
+
+    /// Every few seconds: while macOS reports serious heat, Sharp displays
+    /// run as Fast (about half the encoder work). Returns true on a change.
+    fn check_heat(&mut self) -> bool {
+        let serious = self.backend.thermal_serious();
+        if serious {
+            self.cool_secs = 0;
+            if !self.hot {
+                self.hot = true;
+                tracing::warn!("Mac thermal state is serious");
+                self.alert("The Mac is running hot, so Sharp displays use Fast until it cools down");
+                return true;
+            }
+        } else if self.hot {
+            self.cool_secs += 5;
+            if self.cool_secs >= COOL_SECS {
+                self.hot = false;
+                tracing::info!("Mac has cooled down");
+                self.alert("The Mac has cooled down, so displays are back to their usual picture");
+                return true;
+            }
+        }
+        false
     }
 
     /// The user's bitrate for a monitor, or `auto_kbps` when it has none.
@@ -975,6 +1167,7 @@ impl<B: Backend> Engine<B> {
         s.live.store(false, Ordering::Release);
         s.configured = session;
         s.slow_secs = 0;
+        s.shown = false;
         let sink = FrameSink {
             stream_id: s.stream_id,
             shared: self.sink.clone(),
@@ -1004,6 +1197,7 @@ impl<B: Backend> Engine<B> {
                 tracing::error!(stream = id, "backend could not start the stream: {e:#}");
                 s.warning = Some(format!("Could not start this display: {e}"));
                 self.backend.stop_stream(id);
+                self.start_failed.push((monitor_id, format!("{e}")));
             }
         }
     }
@@ -1215,6 +1409,10 @@ impl<B: Backend> Engine<B> {
                 self.send_cursor(&p);
             }
         }
+        if self.seconds.is_multiple_of(5) && self.check_heat() {
+            reassign = true;
+        }
+        self.check_trials();
         if reassign {
             self.reconcile();
         } else {
@@ -1268,4 +1466,14 @@ fn same_picture(a: &StreamRequest, b: &StreamRequest) -> bool {
         && a.height == b.height
         && a.mode == b.mode
         && a.slot == b.slot
+        && a.hidpi == b.hidpi
+}
+
+fn describe(p: PictureSetting) -> String {
+    let res = match p.resolution {
+        ResolutionPref::P1080 => "1080p",
+        ResolutionPref::P1440 => "1440p",
+        ResolutionPref::Native => "native resolution",
+    };
+    format!("{res} with HiDPI {}", if p.hidpi { "on" } else { "off" })
 }

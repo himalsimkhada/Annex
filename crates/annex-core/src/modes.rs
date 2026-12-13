@@ -92,12 +92,12 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     let mut out: Vec<ModeAssignment> = Vec::with_capacity(order.len());
     let mut first_auto_done = false;
     for m in &order {
-        let eligible = sharp_eligible(m.stream_w);
+        let eligible = sharp_eligible(m.stream_w, m.stream_h);
         let (mode, warning) = match m.pinned {
             Some(VideoMode::Fast) => (VideoMode::Fast, None),
             Some(VideoMode::Sharp) if !eligible => (
                 VideoMode::Fast,
-                Some(format!("Sharp needs a stream width of 2560 or less (this display is {})", m.stream_w)),
+                Some(format!("Sharp needs a picture of 2560 wide or less within the HEVC limit (this display is {}x{})", m.stream_w, m.stream_h)),
             ),
             Some(VideoMode::Sharp) if m.force_fast => (
                 VideoMode::Sharp,

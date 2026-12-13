@@ -68,17 +68,19 @@ pub struct VirtualDisplay {
 unsafe impl Send for VirtualDisplay {}
 
 impl VirtualDisplay {
-    /// Creates a `width × height` 60 Hz display with one mode and hiDPI off
-    /// (spec 3.1). The identity decides what macOS remembers about it.
-    pub fn create(name: &str, width: u32, height: u32, identity: (u32, u32, u32)) -> anyhow::Result<Self> {
+    /// Creates a `width × height` 60 Hz display with one mode (spec 3.1).
+    /// With `hidpi` macOS renders it at twice the pixels, which capture
+    /// scales back down. The identity decides what macOS remembers about it.
+    pub fn create(name: &str, width: u32, height: u32, hidpi: bool, identity: (u32, u32, u32)) -> anyhow::Result<Self> {
         probe()?;
         let (vendor, product, serial) = identity;
         let queue = DispatchQueue::new("annex.vdisplay", None);
         unsafe {
             let desc: Retained<AnyObject> = msg_send![class(c"CGVirtualDisplayDescriptor")?, new];
             let _: () = msg_send![&desc, setName: &*NSString::from_str(name)];
-            let _: () = msg_send![&desc, setMaxPixelsWide: width * 2];
-            let _: () = msg_send![&desc, setMaxPixelsHigh: height * 2];
+            let scale = if hidpi { 2 } else { 1 };
+            let _: () = msg_send![&desc, setMaxPixelsWide: width * scale];
+            let _: () = msg_send![&desc, setMaxPixelsHigh: height * scale];
             // ~100 ppi, so macOS picks a normal (non-Retina) scale.
             let mm = CGSize { width: width as f64 * 25.4 / 100.0, height: height as f64 * 25.4 / 100.0 };
             let _: () = msg_send![&desc, setSizeInMillimeters: mm];
@@ -95,7 +97,7 @@ impl VirtualDisplay {
             let mode_alloc: Allocated<AnyObject> = msg_send![class(c"CGVirtualDisplayMode")?, alloc];
             let mode: Retained<AnyObject> = msg_send![mode_alloc, initWithWidth: width, height: height, refreshRate: 60.0f64];
             let settings: Retained<AnyObject> = msg_send![class(c"CGVirtualDisplaySettings")?, new];
-            let _: () = msg_send![&settings, setHiDPI: 1u32];
+            let _: () = msg_send![&settings, setHiDPI: hidpi as u32];
             let modes = NSArray::from_retained_slice(&[mode]);
             let _: () = msg_send![&settings, setModes: &*modes];
             let ok: bool = msg_send![&obj, applySettings: &*settings];
@@ -106,7 +108,7 @@ impl VirtualDisplay {
             if id == 0 {
                 bail!("the virtual display has no display id");
             }
-            tracing::info!(id, name, width, height, "virtual display created");
+            tracing::info!(id, name, width, height, hidpi, "virtual display created");
             Ok(VirtualDisplay { obj, _queue: queue, id })
         }
     }
@@ -117,8 +119,8 @@ impl VirtualDisplay {
     /// one still there, and ScreenCaptureKit then gives live captures of
     /// either the same picture. Made again while a spacer display is up, it
     /// gets a number of its own.
-    pub fn create_distinct(name: &str, width: u32, height: u32, identity: (u32, u32, u32)) -> anyhow::Result<Self> {
-        let vd = Self::create(name, width, height, identity)?;
+    pub fn create_distinct(name: &str, width: u32, height: u32, hidpi: bool, identity: (u32, u32, u32)) -> anyhow::Result<Self> {
+        let vd = Self::create(name, width, height, hidpi, identity)?;
         vd.wait_online();
         if !crate::displays::shares_unit(vd.id) {
             return Ok(vd);
@@ -127,9 +129,9 @@ impl VirtualDisplay {
         let old = vd.id;
         drop(vd);
         wait_gone(old, Duration::from_secs(2));
-        let spacer = Self::create("Annex", 640, 480, SPACER)?;
+        let spacer = Self::create("Annex", 640, 480, false, SPACER)?;
         spacer.wait_online();
-        let vd = Self::create(name, width, height, identity)?;
+        let vd = Self::create(name, width, height, hidpi, identity)?;
         vd.wait_online();
         drop(spacer);
         let unit = CGDisplayUnitNumber(vd.id);

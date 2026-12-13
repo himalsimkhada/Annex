@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use annex_core::resolution::{ResolutionPref, sharp_eligible, stream_size_for};
 use annex_proto::control::{ModePref, SourcePref, VideoMode};
 use annex_sender::{ConnState, Engine, EngineHandle, EngineOptions, PairingState};
 use objc2::MainThreadMarker;
@@ -46,6 +47,21 @@ struct MonitorView {
     mirror_match: bool,
     /// Bitrate picked by the user in Mbit/s; `None` is automatic.
     bitrate_mbps: Option<u32>,
+    /// "1080p", "1440p" or "native".
+    resolution: &'static str,
+    hidpi: bool,
+    /// The resolution or HiDPI setting is being tried and isn't kept yet.
+    trying: bool,
+    /// What each resolution choice gives on this monitor.
+    sizes: Vec<SizeView>,
+}
+
+#[derive(Serialize)]
+struct SizeView {
+    value: &'static str,
+    width: u32,
+    height: u32,
+    sharp_ok: bool,
 }
 
 #[derive(Serialize)]
@@ -96,6 +112,10 @@ struct View {
     ports: Option<String>,
     mac_name: String,
     log_path: String,
+    /// The Mac is hot, so Sharp displays run as Fast.
+    hot: bool,
+    /// A recent safety change Annex made on its own.
+    alert: Option<String>,
 }
 
 fn mode_str(m: VideoMode) -> &'static str {
@@ -152,6 +172,16 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 },
                 mirror_match: s.mirror_match.contains(&m.id),
                 bitrate_mbps: s.bitrate_prefs.get(&m.id).map(|k| k / 1000),
+                resolution: s.pictures.get(&m.id).copied().unwrap_or_default().resolution.as_str(),
+                hidpi: s.pictures.get(&m.id).copied().unwrap_or_default().hidpi,
+                trying: s.trying.contains(&m.id),
+                sizes: [ResolutionPref::P1080, ResolutionPref::P1440, ResolutionPref::Native]
+                    .into_iter()
+                    .map(|p| {
+                        let (width, height) = stream_size_for(m.native_w, m.native_h, p);
+                        SizeView { value: p.as_str(), width, height, sharp_ok: sharp_eligible(width, height) }
+                    })
+                    .collect(),
             })
             .collect(),
         mac_displays: s.mac_displays,
@@ -194,6 +224,8 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
         }),
         mac_name: annex_mac::host_name(),
         log_path: annex_mac::log_dir().join("annex.log").display().to_string(),
+        hot: s.hot,
+        alert: s.alert.filter(|_| s.alert_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))),
     }
 }
 
@@ -234,6 +266,17 @@ fn set_mirror_match(state: State<AppState>, id: String, on: bool) -> Result<(), 
 fn set_bitrate(state: State<AppState>, id: String, mbps: Option<u32>) -> Result<(), String> {
     let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
     state.engine.set_bitrate(id, mbps.filter(|m| *m > 0).map(|m| m.saturating_mul(1000)));
+    Ok(())
+}
+
+#[tauri::command]
+fn set_picture(state: State<AppState>, id: String, resolution: Option<String>, hidpi: Option<bool>) -> Result<(), String> {
+    let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
+    let resolution = match resolution {
+        Some(r) => Some(ResolutionPref::parse(&r).ok_or_else(|| format!("unknown resolution {r}"))?),
+        None => None,
+    };
+    state.engine.set_picture(id, resolution, hidpi);
     Ok(())
 }
 
@@ -490,6 +533,7 @@ pub fn run() {
             set_monitor,
             set_mirror_match,
             set_bitrate,
+            set_picture,
             set_client_cursor,
             set_autostart,
             request_screen_recording,

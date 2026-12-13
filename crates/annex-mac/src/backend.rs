@@ -220,7 +220,7 @@ impl MacBackend {
         if let Some(old) = self.retired.remove(&identity) {
             vdisplay::wait_gone(old, Duration::from_secs(2));
         }
-        VirtualDisplay::create_distinct(&name, req.width, req.height, identity)
+        VirtualDisplay::create_distinct(&name, req.width, req.height, req.hidpi, identity)
     }
 
     fn create(&mut self, req: &StreamRequest, sink: FrameSink) -> anyhow::Result<MacStream> {
@@ -339,6 +339,7 @@ fn same_display(a: &StreamRequest, b: &StreamRequest) -> bool {
         && a.height == b.height
         && a.slot == b.slot
         && a.receiver_id == b.receiver_id
+        && a.hidpi == b.hidpi
 }
 
 impl Backend for MacBackend {
@@ -429,6 +430,10 @@ impl Backend for MacBackend {
         if let Some(s) = self.streams.get(&stream_id) {
             s.shared.pipe.lock().unwrap().encoder.set_bitrate(kbps);
         }
+    }
+
+    fn thermal_serious(&mut self) -> bool {
+        crate::sys::thermal_serious()
     }
 
     fn set_client_cursor(&mut self, on: bool, sink: Option<CursorSink>) {

@@ -6,6 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use annex_proto::control::{ModePref, SourcePref};
+
+use crate::resolution::ResolutionPref;
 use annex_proto::keys::{StaticKeypair, hex32};
 use annex_proto::pairing::PeerIdentity;
 use serde::de::DeserializeOwned;
@@ -131,6 +133,35 @@ pub struct SenderConfig {
     /// that isn't listed uses the automatic bitrate for its size and mode.
     #[serde(default)]
     pub bitrate_kbps: BTreeMap<String, u32>,
+    /// Receiver monitor id → stream resolution. Missing is 1080p.
+    #[serde(default)]
+    pub resolution: BTreeMap<String, ResolutionPref>,
+    /// Receiver monitor id → HiDPI virtual display. Missing is on.
+    #[serde(default)]
+    pub hidpi: BTreeMap<String, bool>,
+    /// Receiver monitor id → the last picture setting that showed on the PC
+    /// for a while. Missing is the default setting.
+    #[serde(default)]
+    pub confirmed: BTreeMap<String, PictureSetting>,
+    /// Monitors running a picture setting that hasn't been confirmed yet.
+    /// Written before the setting is applied, so if Annex dies while trying
+    /// it, the next start goes back to the confirmed one.
+    #[serde(default)]
+    pub trying: BTreeSet<String>,
+}
+
+/// The per-monitor settings that change the virtual display or the encoded
+/// size: the ones a bad pick could make fail.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureSetting {
+    pub resolution: ResolutionPref,
+    pub hidpi: bool,
+}
+
+impl Default for PictureSetting {
+    fn default() -> Self {
+        PictureSetting { resolution: ResolutionPref::default(), hidpi: true }
+    }
 }
 
 impl SenderConfig {
@@ -144,7 +175,42 @@ impl SenderConfig {
             encoder_budget_mpx: None,
             mirror_match: BTreeSet::new(),
             bitrate_kbps: BTreeMap::new(),
+            resolution: BTreeMap::new(),
+            hidpi: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
+            trying: BTreeSet::new(),
         }
+    }
+
+    /// The picture setting picked for a monitor.
+    pub fn picture(&self, monitor_id: u64) -> PictureSetting {
+        let key = monitor_id.to_string();
+        let d = PictureSetting::default();
+        PictureSetting {
+            resolution: self.resolution.get(&key).copied().unwrap_or(d.resolution),
+            hidpi: self.hidpi.get(&key).copied().unwrap_or(d.hidpi),
+        }
+    }
+
+    /// Stores a monitor's picture setting, leaving defaults out of the file.
+    pub fn set_picture(&mut self, monitor_id: u64, p: PictureSetting) {
+        let key = monitor_id.to_string();
+        let d = PictureSetting::default();
+        if p.resolution == d.resolution {
+            self.resolution.remove(&key);
+        } else {
+            self.resolution.insert(key.clone(), p.resolution);
+        }
+        if p.hidpi == d.hidpi {
+            self.hidpi.remove(&key);
+        } else {
+            self.hidpi.insert(key, p.hidpi);
+        }
+    }
+
+    /// The last picture setting known to work on a monitor.
+    pub fn confirmed_picture(&self, monitor_id: u64) -> PictureSetting {
+        self.confirmed.get(&monitor_id.to_string()).copied().unwrap_or_default()
     }
 
     /// Slot for a receiver monitor, assigning the lowest free one on first sight.
@@ -256,5 +322,21 @@ mod tests {
         let old: String = text.lines().take_while(|l| !l.starts_with("[bitrate_kbps]")).collect::<Vec<_>>().join("\n");
         let back: SenderConfig = toml::from_str(&old).unwrap();
         assert!(back.bitrate_kbps.is_empty());
+    }
+
+    #[test]
+    fn picture_settings_roundtrip() {
+        let mut c = SenderConfig::fresh();
+        assert_eq!(c.picture(7), PictureSetting::default());
+        let p = PictureSetting { resolution: ResolutionPref::Native, hidpi: false };
+        c.set_picture(7, p);
+        c.confirmed.insert("7".into(), p);
+        c.trying.insert("8".into());
+        let back: SenderConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.picture(7), p);
+        assert_eq!(back.confirmed_picture(7), p);
+        assert!(back.trying.contains("8"));
+        c.set_picture(7, PictureSetting::default());
+        assert!(c.resolution.is_empty() && c.hidpi.is_empty());
     }
 }

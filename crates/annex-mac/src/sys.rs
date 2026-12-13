@@ -84,3 +84,10 @@ pub fn request_screen_recording() -> bool {
 pub struct SendBox<T>(pub T);
 unsafe impl<T> Send for SendBox<T> {}
 unsafe impl<T> Sync for SendBox<T> {}
+
+/// macOS reports serious or critical heat (it is throttling, or about to).
+pub fn thermal_serious() -> bool {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    let state = NSProcessInfo::processInfo().thermalState();
+    state == NSProcessInfoThermalState::Serious || state == NSProcessInfoThermalState::Critical
+}

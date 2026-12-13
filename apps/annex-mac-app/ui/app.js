@@ -192,6 +192,8 @@ function renderShell(v) {
   showIf($('perm'), !v.screen_recording);
   let msg = ui.error;
   if (!msg && v.state === 'connected' && !v.receiver_hevc_ok) msg = 'The PC’s graphics driver reports no HEVC decoding, so it can’t show the stream.';
+  if (!msg && v.alert) msg = v.alert;
+  if (!msg && v.hot) msg = 'The Mac is running hot, so Sharp displays use Fast until it cools down.';
   if (!msg && v.state !== 'connected' && v.message) msg = v.message;
   showIf($('message'), !!msg);
   setText($('message-text'), msg);
@@ -363,6 +365,7 @@ function renderSettings(v, m) {
   if (p.mode === 'auto' && s && s.live) help += ` This one is ${s.mode} right now.`;
   setText($('mode-help'), help);
 
+  renderResolution(v, m, p, s);
   renderBitrate(v, p, s);
 
   const mirror = p.source !== 'extend';
@@ -399,6 +402,33 @@ function renderSettings(v, m) {
       ? 'Match is sharper and fills the PC monitor. Your Mac’s own screen gets the bars instead. Best when the PC monitor is your main screen.'
       : 'Fit keeps your Mac’s shape, so the PC monitor shows black bars.');
   }
+}
+
+function renderResolution(v, m, p, s) {
+  setSeg($('seg-res'), p.resolution);
+  const size = (val) => m.sizes.find((x) => x.value === val);
+  for (const b of $('seg-res').querySelectorAll('button')) {
+    const z = size(b.dataset.v);
+    setAttr(b, 'title', z ? `${z.width}×${z.height}` : null);
+  }
+  const z = size(p.resolution);
+  setText($('res-now'), s && s.live ? `${s.width}×${s.height}` : z ? `${z.width}×${z.height}` : '');
+  let help = p.resolution === '1080p'
+    ? 'The safe default. Uses the least encoder work and battery.'
+    : 'Sharper text on a big monitor, but more encoder work, bitrate and battery.';
+  if (z && p.resolution !== '1080p' && z.width === size('1080p')?.width) help = 'This monitor is no bigger than 1080p, so this is the same as 1080p.';
+  if (z && !z.sharp_ok) help += ' Too wide for Sharp, so it runs as Fast.';
+  if (m.trying) help += ' Trying it: if the PC shows no picture in 40 seconds, Annex goes back to the last setting that worked.';
+  setText($('res-help'), help);
+
+  setSwitch($('hidpi-switch'), p.hidpi);
+  const vd = p.source === 'extend' || p.match;
+  $('hidpi-switch').disabled = !vd;
+  setText($('hidpi-help'), !vd
+    ? 'Only for a new display or a matched mirror; a plain mirror shows the Mac display as it is.'
+    : p.hidpi
+      ? 'The Mac draws the display at twice the pixels and scales it down, so text is smoother. Costs Mac GPU and battery.'
+      : 'The Mac draws the display at the stream size. Lightest on the Mac.');
 }
 
 function renderBitrate(v, p, s) {
@@ -675,6 +705,15 @@ $('mirror-src').addEventListener('change', (e) => {
   const m = selectedMonitor();
   e.target.blur();
   if (m) act(setMonitor(m.id, 'source', e.target.value));
+});
+$('seg-res').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  const m = selectedMonitor();
+  if (b && m) act(setMonitor(m.id, 'resolution', b.dataset.v));
+});
+$('hidpi-switch').addEventListener('click', () => {
+  const m = selectedMonitor();
+  if (m && !$('hidpi-switch').disabled) act(setMonitor(m.id, 'hidpi', !monitorView(current, m).hidpi));
 });
 $('bitrate').addEventListener('change', (e) => {
   const m = selectedMonitor();

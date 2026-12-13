@@ -139,6 +139,24 @@
             </div>
             <div class="field">
               <div class="field-head">
+                <span class="label" id="res-l">Resolution</span>
+                <span class="tiny mono" id="res-now"></span>
+              </div>
+              <div class="seg" role="group" aria-labelledby="res-l" id="seg-res" style="--n: 3">
+                <span class="hl" aria-hidden="true"></span>
+                <button data-v="1080p">1080p</button><button data-v="1440p">1440p</button><button data-v="native">Native</button>
+              </div>
+              <p class="help" id="res-help"></p>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <span class="label" id="hidpi-l">HiDPI</span>
+                <button class="switch" role="switch" aria-checked="false" aria-labelledby="hidpi-l" id="hidpi-switch"><span class="track"><span class="knob"></span></span></button>
+              </div>
+              <p class="help" id="hidpi-help"></p>
+            </div>
+            <div class="field">
+              <div class="field-head">
                 <label class="label" for="bitrate">Bitrate</label>
                 <span class="tiny mono" id="bitrate-now"></span>
               </div>

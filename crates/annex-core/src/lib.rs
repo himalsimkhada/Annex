@@ -11,4 +11,4 @@ pub mod resolution;
 pub mod stats;
 
 pub use modes::{EncoderBudget, MonitorDemand, assign_modes};
-pub use resolution::{sharp_eligible, stream_size};
+pub use resolution::{ResolutionPref, sharp_eligible, stream_size, stream_size_for};
