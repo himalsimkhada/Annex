@@ -2,7 +2,8 @@
 //! input, entirely on the GPU. Kernels are compiled at startup from source.
 
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, anyhow, bail};
 use block2::RcBlock;
@@ -76,6 +77,50 @@ pub struct Packer {
     sharp: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     fast: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     cache: CFRetained<CVMetalTextureCache>,
+    profile: Arc<Mutex<Profile>>,
+}
+
+/// Where packing time goes, summed per mode and logged every 600 frames
+/// (~10 s at 60 fps): CPU setup before the GPU is asked, the kernel itself
+/// on the GPU, and the rest (waiting for the GPU and for the completion
+/// callback).
+#[derive(Default)]
+struct Profile {
+    sharp: Sums,
+    fast: Sums,
+}
+
+#[derive(Default)]
+struct Sums {
+    n: u32,
+    setup_ms: f64,
+    gpu_ms: f64,
+    total_ms: f64,
+}
+
+impl Profile {
+    fn add(&mut self, mode: VideoMode, setup_ms: f64, gpu_ms: f64, total_ms: f64) {
+        let s = match mode {
+            VideoMode::Sharp => &mut self.sharp,
+            VideoMode::Fast => &mut self.fast,
+        };
+        s.n += 1;
+        s.setup_ms += setup_ms;
+        s.gpu_ms += gpu_ms;
+        s.total_ms += total_ms;
+        if s.n == 600 {
+            let n = s.n as f64;
+            tracing::info!(
+                mode = mode.as_str(),
+                setup_ms = format_args!("{:.2}", s.setup_ms / n),
+                gpu_ms = format_args!("{:.2}", s.gpu_ms / n),
+                wait_ms = format_args!("{:.2}", (s.total_ms - s.setup_ms - s.gpu_ms) / n),
+                total_ms = format_args!("{:.2}", s.total_ms / n),
+                "pack profile"
+            );
+            *s = Sums::default();
+        }
+    }
 }
 
 // Metal devices, queues, pipeline states and texture caches are thread-safe.
@@ -103,7 +148,7 @@ impl Packer {
             bail!("CVMetalTextureCacheCreate failed ({rc})");
         }
         let cache = unsafe { CFRetained::from_raw(NonNull::new_unchecked(cache)) };
-        Ok(Packer { device, queue, sharp, fast, cache })
+        Ok(Packer { device, queue, sharp, fast, cache, profile: Arc::default() })
     }
 
     fn texture(
@@ -138,6 +183,7 @@ impl Packer {
         dst: &CVPixelBuffer,
         done: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<()> {
+        let started = Instant::now();
         let (dw, dh) = match mode {
             VideoMode::Sharp => (w, h * 2),
             VideoMode::Fast => (w, h),
@@ -165,7 +211,13 @@ impl Packer {
         enc.endEncoding();
         // The CoreVideo textures must live until the GPU is done.
         let keep = Mutex::new(Some((s, y, c, done)));
-        let handler = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        let profile = self.profile.clone();
+        let setup_ms = started.elapsed().as_secs_f64() * 1e3;
+        let handler = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let total_ms = started.elapsed().as_secs_f64() * 1e3;
+            let cb = unsafe { cb.as_ref() };
+            let gpu_ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3).max(0.0);
+            profile.lock().unwrap().add(mode, setup_ms, gpu_ms, total_ms);
             if let Some((_s, _y, _c, done)) = keep.lock().unwrap().take() {
                 done();
             }
