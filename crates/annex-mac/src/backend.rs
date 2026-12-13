@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,9 +13,13 @@ use annex_sender::{Backend, CursorSink, FrameSink, StreamRequest};
 use anyhow::Context;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use objc2_core_foundation::CFRetained;
-use objc2_core_video::{CVPixelBuffer, CVPixelBufferPool};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferPool, kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+};
 
-use crate::capture::Capture;
+use crate::capture::{Capture, CaptureFormat};
 use crate::cursor::{CursorTracker, Target};
 use crate::displays::Mirrored;
 use crate::encode::Encoder;
@@ -41,6 +45,31 @@ struct Pace {
     armed: bool,
 }
 
+/// Logs what ScreenCaptureKit really delivered for direct capture, so the
+/// colour format can be checked on a real Mac: it must be '420f' with the
+/// BT.709 matrix, or the PC shows wrong colours.
+#[allow(deprecated)]
+fn log_direct_format(buf: &CVPixelBuffer) {
+    let fourcc = CVPixelBufferGetPixelFormatType(buf).to_be_bytes();
+    let attach = |key| unsafe { buf.attachment(key, std::ptr::null_mut()) }.map(|v| format!("{v:?}")).unwrap_or_else(|| "none".into());
+    tracing::info!(
+        format = %String::from_utf8_lossy(&fourcc),
+        width = CVPixelBufferGetWidth(buf),
+        height = CVPixelBufferGetHeight(buf),
+        luma_stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0),
+        chroma_stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1),
+        matrix = %attach(unsafe { kCVImageBufferYCbCrMatrixKey }),
+        primaries = %attach(unsafe { kCVImageBufferColorPrimariesKey }),
+        transfer = %attach(unsafe { kCVImageBufferTransferFunctionKey }),
+        "direct capture: first NV12 frame"
+    );
+}
+
+/// What a stream captures: NV12 for Fast with direct capture on, else BGRA.
+fn capture_format(req: &StreamRequest) -> CaptureFormat {
+    if req.mode == VideoMode::Fast && req.direct_capture { CaptureFormat::Nv12 } else { CaptureFormat::Bgra }
+}
+
 /// Packing + encoding for one mode. Replaced when the mode changes.
 struct Pipe {
     mode: VideoMode,
@@ -64,6 +93,8 @@ struct Shared {
     pending: Mutex<Option<(PixelBuffer, Instant)>>,
     pace: Mutex<Pace>,
     timer: DispatchRetained<DispatchQueue>,
+    /// The first direct NV12 frame's format has been logged.
+    logged_direct: AtomicBool,
 }
 
 impl Shared {
@@ -101,6 +132,22 @@ impl Shared {
 
     fn process(self: &Arc<Self>, src: &CVPixelBuffer, captured: Instant) {
         let pipe = self.pipe.lock().unwrap().clone();
+        #[allow(deprecated)]
+        let format = CVPixelBufferGetPixelFormatType(src);
+        if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+            // Captured as the encoder's own format: no Metal pass.
+            if pipe.mode != VideoMode::Fast {
+                // Left over from before a switch to Sharp; the new capture
+                // delivers BGRA in a moment.
+                return;
+            }
+            if !self.logged_direct.swap(true, Ordering::Relaxed) {
+                log_direct_format(src);
+            }
+            pipe.encoder.encode(src, captured, 0.0);
+            *self.last.lock().unwrap() = Some(SendBox(unsafe { CFRetained::retain(NonNull::from(src)) }));
+            return;
+        }
         // Never queue up behind a slow GPU or encoder: keep only the newest.
         if pipe.inflight.load(Ordering::Acquire) >= 2 {
             *self.pending.lock().unwrap() = Some((SendBox(unsafe { CFRetained::retain(NonNull::from(src)) }), captured));
@@ -266,6 +313,7 @@ impl MacBackend {
             pending: Mutex::new(None),
             pace: Mutex::new(Pace::default()),
             timer: DispatchQueue::new("annex.pace", None),
+            logged_direct: AtomicBool::new(false),
         });
         let cb = shared.clone();
         let capture = Capture::start(
@@ -273,6 +321,7 @@ impl MacBackend {
             req.width,
             req.height,
             req.fps,
+            capture_format(req),
             !self.client_cursor,
             Box::new(move |buf, t| cb.on_capture(buf, t)),
         )?;
@@ -324,7 +373,15 @@ impl MacStream {
     fn recapture(&mut self, target: u32, shows_cursor: bool) -> anyhow::Result<()> {
         self.capture.take();
         let cb = self.shared.clone();
-        let c = Capture::start(target, self.req.width, self.req.height, self.req.fps, shows_cursor, Box::new(move |buf, t| cb.on_capture(buf, t)))?;
+        let c = Capture::start(
+            target,
+            self.req.width,
+            self.req.height,
+            self.req.fps,
+            capture_format(&self.req),
+            shows_cursor,
+            Box::new(move |buf, t| cb.on_capture(buf, t)),
+        )?;
         self.capture = Some(c);
         self.display_id = target;
         Ok(())
@@ -384,8 +441,19 @@ impl Backend for MacBackend {
                 let pipe = self.new_pipe(req, sink)?;
                 *s.shared.pipe.lock().unwrap() = pipe;
             }
+            let refmt = capture_format(&s.req) != capture_format(req);
             let shared = s.shared.clone();
-            self.streams.get_mut(&req.stream_id).unwrap().req = req.clone();
+            let shows_cursor = !self.client_cursor;
+            let s = self.streams.get_mut(&req.stream_id).unwrap();
+            s.req = req.clone();
+            if refmt {
+                // The capture's pixel format follows the mode.
+                shared.logged_direct.store(false, Ordering::Relaxed);
+                let target = s.display_id;
+                if let Err(e) = s.recapture(target, shows_cursor) {
+                    tracing::warn!(stream = req.stream_id, "could not restart the capture for the new mode: {e:#}");
+                }
+            }
             shared.resend();
             return Ok(());
         }

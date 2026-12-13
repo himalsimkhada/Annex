@@ -998,6 +998,7 @@ impl<B: Backend> Engine<B> {
                 bitrate_kbps: kbps,
                 hidpi,
                 fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
+                direct_capture: self.cfg.fast_direct_capture,
             };
             let warning = a.warning.clone().or(p.note);
             match self.streams.get_mut(&m.id) {

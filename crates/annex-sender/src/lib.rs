@@ -40,6 +40,9 @@ pub struct StreamRequest {
     /// Frames per second: the virtual display's refresh, capture pacing and
     /// the encoder's expected rate.
     pub fps: u32,
+    /// Fast captures NV12 and hands it straight to the encoder instead of
+    /// capturing BGRA and converting it on the GPU.
+    pub direct_capture: bool,
 }
 
 /// Platform part of the sender. Called from the engine thread only.

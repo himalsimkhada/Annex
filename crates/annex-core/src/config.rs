@@ -151,6 +151,11 @@ pub struct SenderConfig {
     /// it, the next start goes back to the confirmed one.
     #[serde(default)]
     pub trying: BTreeSet<String>,
+    /// Fast captures NV12 straight for the encoder, skipping the GPU
+    /// conversion. Off brings back the old path (for comparing; needs a
+    /// restart of Annex).
+    #[serde(default = "default_true")]
+    pub fast_direct_capture: bool,
 }
 
 /// The per-monitor settings that change the virtual display or the encoded
@@ -190,6 +195,7 @@ impl SenderConfig {
             fps: BTreeMap::new(),
             confirmed: BTreeMap::new(),
             trying: BTreeSet::new(),
+            fast_direct_capture: true,
         }
     }
 
@@ -339,6 +345,8 @@ mod tests {
         let old: String = text.lines().take_while(|l| !l.starts_with("[bitrate_kbps]")).collect::<Vec<_>>().join("\n");
         let back: SenderConfig = toml::from_str(&old).unwrap();
         assert!(back.bitrate_kbps.is_empty());
+        // ... and keep direct capture on.
+        assert!(back.fast_direct_capture);
     }
 
     #[test]

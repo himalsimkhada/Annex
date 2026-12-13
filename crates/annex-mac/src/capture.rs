@@ -12,9 +12,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::kCGColorSpaceSRGB;
+use objc2_core_graphics::{kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2};
 use objc2_core_media::{CMSampleBuffer, CMTime};
-use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_32BGRA};
+use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSString};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream,
@@ -23,6 +23,17 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::sys::{SendBox, instant_from_mach};
+
+/// Pixel format ScreenCaptureKit delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureFormat {
+    /// 32-bit BGRA, packed by a Metal kernel (Sharp, and Fast when direct
+    /// capture is off).
+    Bgra,
+    /// NV12, full range, BT.709: what the encoder takes for Fast, so frames
+    /// go straight to it with no Metal pass.
+    Nv12,
+}
 
 /// Called on the capture queue with each new frame and its capture time.
 pub type FrameFn = Box<dyn Fn(&CVPixelBuffer, Instant) + Send + Sync>;
@@ -179,16 +190,32 @@ pub struct Capture {
 unsafe impl Send for Capture {}
 
 impl Capture {
-    /// Captures `display_id` scaled to `width × height` BGRA at up to twice
-    /// `fps` (the backend paces it down to `fps`).
-    pub fn start(display_id: u32, width: u32, height: u32, fps: u32, shows_cursor: bool, on_frame: FrameFn) -> anyhow::Result<Self> {
+    /// Captures `display_id` scaled to `width × height` in `format` at up to
+    /// twice `fps` (the backend paces it down to `fps`).
+    pub fn start(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: CaptureFormat,
+        shows_cursor: bool,
+        on_frame: FrameFn,
+    ) -> anyhow::Result<Self> {
         let display = find_display(display_id)?;
         unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new());
             let cfg = SCStreamConfiguration::new();
             cfg.setWidth(width as usize);
             cfg.setHeight(height as usize);
-            cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
+            match format {
+                CaptureFormat::Bgra => cfg.setPixelFormat(kCVPixelFormatType_32BGRA),
+                CaptureFormat::Nv12 => {
+                    // Full range and BT.709, as the Metal kernel and the PC
+                    // shader use (spec 3.6), so the PC can't tell the paths apart.
+                    cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+                    cfg.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+                }
+            }
             // Asking for exactly 1/60 makes SCK skip every other frame when
             // they arrive a little early, which halves a 60 Hz display to
             // ~30 fps. Ask for twice the rate and let the backend pace it.
@@ -228,7 +255,7 @@ impl Capture {
                 None => {}
                 Some(e) => bail!("screen capture failed to start: {e}"),
             }
-            tracing::info!(display_id, width, height, fps, "capture started");
+            tracing::info!(display_id, width, height, fps, format = ?format, "capture started");
             Ok(Capture { stream, cfg, output, _queue: queue })
         }
     }
