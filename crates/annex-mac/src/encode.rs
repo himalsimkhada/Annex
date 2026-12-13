@@ -76,7 +76,7 @@ fn dict(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFT
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, kbps: u32, sink: FrameSink) -> anyhow::Result<Self> {
+    pub fn new(width: u32, height: u32, kbps: u32, fps: u32, sink: FrameSink) -> anyhow::Result<Self> {
         let ctx = Box::into_raw(Box::new(Ctx {
             sink: Mutex::new(sink),
             out: Mutex::new((Vec::with_capacity(1 << 20), Vec::with_capacity(1 << 20))),
@@ -122,7 +122,7 @@ impl Encoder {
                 )
             };
             if status == 0 && !out.is_null() {
-                tracing::info!(width, height, low_latency, "HEVC encoder ready");
+                tracing::info!(width, height, fps, low_latency, "HEVC encoder ready");
                 session = Some(unsafe { CFRetained::from_raw(NonNull::new_unchecked(out)) });
                 break;
             }
@@ -146,7 +146,7 @@ impl Encoder {
             enc.set(kVTCompressionPropertyKey_AllowFrameReordering, no);
             enc.set(kVTCompressionPropertyKey_MaxFrameDelayCount, &num(0));
             enc.set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes);
-            enc.set(kVTCompressionPropertyKey_ExpectedFrameRate, &num(60));
+            enc.set(kVTCompressionPropertyKey_ExpectedFrameRate, &num(fps as i64));
             enc.set(kVTCompressionPropertyKey_AllowTemporalCompression, yes);
             enc.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, &num(36000));
             enc.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);

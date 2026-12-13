@@ -10,6 +10,25 @@ pub const FAST_KBPS_1080P: u32 = 40_000;
 pub const MIN_KBPS: u32 = 15_000;
 pub const MAX_KBPS: u32 = 150_000;
 
+/// Frame rates a monitor can be set to.
+pub const FPS_CHOICES: [u32; 4] = [30, 60, 90, 120];
+pub const DEFAULT_FPS: u32 = 60;
+/// Sharp encodes twice the pixels; above this it can't keep up, so faster
+/// displays run as Fast.
+pub const SHARP_MAX_FPS: u32 = 90;
+
+/// The frame rate a monitor runs at: the picked one, but never more than the
+/// PC monitor refreshes (`refresh_mhz` 0 means unknown).
+pub fn effective_fps(picked: u32, refresh_mhz: u32) -> u32 {
+    let picked = if FPS_CHOICES.contains(&picked) { picked } else { DEFAULT_FPS };
+    if refresh_mhz == 0 {
+        return picked;
+    }
+    // 59.94 Hz counts as 60, 119.88 as 120.
+    let hz = (refresh_mhz + 500) / 1000;
+    FPS_CHOICES.iter().copied().filter(|f| *f <= picked && *f <= hz).max().unwrap_or(FPS_CHOICES[0])
+}
+
 /// Encoder throughput available for all streams, in encoded megapixels per
 /// second. Sharp costs 2× its picture size (it encodes W×2H).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +69,7 @@ pub struct MonitorDemand {
     pub pinned: Option<VideoMode>,
     /// Runtime measurement says Sharp can't be sustained on this stream.
     pub force_fast: bool,
+    pub fps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,22 +83,25 @@ pub struct ModeAssignment {
     pub downgraded: bool,
 }
 
-pub fn cost_mpx(w: u32, h: u32, mode: VideoMode) -> f64 {
-    let px = w as f64 * h as f64 * 60.0 / 1e6;
+pub fn cost_mpx(w: u32, h: u32, mode: VideoMode, fps: u32) -> f64 {
+    let px = w as f64 * h as f64 * fps as f64 / 1e6;
     match mode {
         VideoMode::Sharp => px * 2.0,
         VideoMode::Fast => px,
     }
 }
 
-/// Default bitrate for a stream, scaled by its pixel count relative to 1080p.
-pub fn default_bitrate_kbps(w: u32, h: u32, mode: VideoMode) -> u32 {
+/// Default bitrate for a stream, scaled by its pixel count relative to 1080p
+/// and by the square root of its frame rate relative to 60 (more frames are
+/// each more alike, so they need fewer bits apiece; 30 fps gets ~71 %).
+pub fn default_bitrate_kbps(w: u32, h: u32, mode: VideoMode, fps: u32) -> u32 {
     let base = match mode {
         VideoMode::Sharp => SHARP_KBPS_1080P,
         VideoMode::Fast => FAST_KBPS_1080P,
     } as f64;
     let scale = (w as f64 * h as f64 / (1920.0 * 1080.0)).clamp(0.5, 2.0);
-    ((base * scale) as u32).clamp(MIN_KBPS, MAX_KBPS)
+    let rate = (fps.max(1) as f64 / DEFAULT_FPS as f64).sqrt();
+    ((base * scale * rate) as u32).clamp(MIN_KBPS, MAX_KBPS)
 }
 
 /// Default: the most important display is Sharp (if eligible), others Fast.
@@ -92,16 +115,21 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     let mut out: Vec<ModeAssignment> = Vec::with_capacity(order.len());
     let mut first_auto_done = false;
     for m in &order {
-        let eligible = sharp_eligible(m.stream_w, m.stream_h);
+        let size_ok = sharp_eligible(m.stream_w, m.stream_h);
+        let eligible = size_ok && m.fps <= SHARP_MAX_FPS;
         let (mode, warning) = match m.pinned {
             Some(VideoMode::Fast) => (VideoMode::Fast, None),
+            Some(VideoMode::Sharp) if size_ok && !eligible => (
+                VideoMode::Fast,
+                Some(format!("Sharp runs at up to {SHARP_MAX_FPS} fps; this display is set to {}", m.fps)),
+            ),
             Some(VideoMode::Sharp) if !eligible => (
                 VideoMode::Fast,
                 Some(format!("Sharp needs a picture of 2560 wide or less within the HEVC limit (this display is {}x{})", m.stream_w, m.stream_h)),
             ),
             Some(VideoMode::Sharp) if m.force_fast => (
                 VideoMode::Sharp,
-                Some("The encoder can't keep Sharp at 60 fps on this display".to_string()),
+                Some(format!("The encoder can't keep Sharp at {} fps on this display", m.fps)),
             ),
             Some(VideoMode::Sharp) => (VideoMode::Sharp, None),
             None => {
@@ -122,7 +150,7 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     let total = |out: &[ModeAssignment]| -> f64 {
         out.iter()
             .zip(&order)
-            .map(|(a, m)| cost_mpx(m.stream_w, m.stream_h, a.mode))
+            .map(|(a, m)| cost_mpx(m.stream_w, m.stream_h, a.mode, m.fps))
             .sum()
     };
     // Downgrade unpinned Sharp streams from the least important up.
@@ -138,12 +166,12 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     if total(&out) > budget.mpx_per_sec {
         for (a, m) in out.iter_mut().zip(&order) {
             if a.mode == VideoMode::Sharp && m.pinned == Some(VideoMode::Sharp) && a.warning.is_none() {
-                a.warning = Some("Encoder budget exceeded: pinned Sharp may not hold 60 fps".to_string());
+                a.warning = Some(format!("Encoder budget exceeded: pinned Sharp may not hold {} fps", m.fps));
             }
         }
     }
     for (a, m) in out.iter_mut().zip(&order) {
-        a.bitrate_kbps = default_bitrate_kbps(m.stream_w, m.stream_h, a.mode);
+        a.bitrate_kbps = default_bitrate_kbps(m.stream_w, m.stream_h, a.mode, m.fps);
     }
     out
 }
@@ -153,7 +181,7 @@ mod tests {
     use super::*;
 
     fn mon(id: u64, w: u32, prio: u8, pinned: Option<VideoMode>) -> MonitorDemand {
-        MonitorDemand { monitor_id: id, stream_w: w, stream_h: 1080, priority: prio, pinned, force_fast: false }
+        MonitorDemand { monitor_id: id, stream_w: w, stream_h: 1080, priority: prio, pinned, force_fast: false, fps: 60 }
     }
 
     #[test]
@@ -180,5 +208,31 @@ mod tests {
         let a = assign_modes(&[mon(1, 3440, 0, Some(VideoMode::Sharp))], &EncoderBudget::single_engine());
         assert_eq!(a[0].mode, VideoMode::Fast);
         assert!(a[0].warning.is_some());
+    }
+
+    #[test]
+    fn frame_rates() {
+        assert_eq!(effective_fps(120, 165_000), 120);
+        assert_eq!(effective_fps(120, 60_000), 60);
+        assert_eq!(effective_fps(120, 59_940), 60);
+        assert_eq!(effective_fps(90, 75_000), 60);
+        assert_eq!(effective_fps(30, 144_000), 30);
+        assert_eq!(effective_fps(45, 144_000), 60);
+        assert_eq!(effective_fps(120, 0), 120);
+        // 60 fps keeps today's bitrates; 30 needs less.
+        assert_eq!(default_bitrate_kbps(1920, 1080, VideoMode::Sharp, 60), 80_000);
+        assert_eq!(default_bitrate_kbps(1920, 1080, VideoMode::Fast, 30), 28_284);
+        // Sharp stops at 90 fps.
+        let mut m = mon(1, 1920, 0, None);
+        m.fps = 120;
+        let a = assign_modes(&[m.clone()], &EncoderBudget::single_engine());
+        assert_eq!(a[0].mode, VideoMode::Fast);
+        m.pinned = Some(VideoMode::Sharp);
+        let a = assign_modes(&[m.clone()], &EncoderBudget::single_engine());
+        assert_eq!(a[0].mode, VideoMode::Fast);
+        assert!(a[0].warning.is_some());
+        m.fps = 90;
+        let a = assign_modes(&[m], &EncoderBudget::single_engine());
+        assert_eq!(a[0].mode, VideoMode::Sharp);
     }
 }

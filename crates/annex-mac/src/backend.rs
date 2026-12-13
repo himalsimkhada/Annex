@@ -26,9 +26,12 @@ use crate::vdisplay::{self, VirtualDisplay};
 type PixelBuffer = SendBox<CFRetained<CVPixelBuffer>>;
 
 /// Frames closer together than this wait for the gap to pass. SCK is asked
-/// for up to 120 fps (see capture.rs); this keeps a 120 Hz display at ~60
-/// while frame jitter on a 60 Hz display never delays anything.
-const MIN_GAP: Duration = Duration::from_millis(12);
+/// for twice the stream's frame rate (see capture.rs); a gap of 72 % of the
+/// frame interval keeps a faster display at the stream's rate while frame
+/// jitter at the stream's own rate never delays anything (12 ms at 60 fps).
+fn min_gap(fps: u32) -> Duration {
+    Duration::from_secs_f64(0.72 / fps.max(1) as f64)
+}
 
 #[derive(Default)]
 struct Pace {
@@ -50,6 +53,7 @@ struct Pipe {
 struct Shared {
     width: u32,
     height: u32,
+    min_gap: Duration,
     packer: Arc<Packer>,
     pipe: Mutex<Arc<Pipe>>,
     /// Last captured picture, so a keyframe can be sent while the screen is
@@ -66,7 +70,7 @@ impl Shared {
     fn on_capture(self: &Arc<Self>, src: &CVPixelBuffer, captured: Instant) {
         let now = Instant::now();
         let mut pace = self.pace.lock().unwrap();
-        let wait = pace.last.map(|t| (t + MIN_GAP).saturating_duration_since(now)).unwrap_or_default();
+        let wait = pace.last.map(|t| (t + self.min_gap).saturating_duration_since(now)).unwrap_or_default();
         if !wait.is_zero() {
             pace.held = Some((SendBox(unsafe { CFRetained::retain(NonNull::from(src)) }), captured));
             if !pace.armed {
@@ -193,7 +197,7 @@ impl MacBackend {
             VideoMode::Sharp => (req.width, req.height * 2),
             VideoMode::Fast => (req.width, req.height),
         };
-        let encoder = Encoder::new(w, h, req.bitrate_kbps, sink)?;
+        let encoder = Encoder::new(w, h, req.bitrate_kbps, req.fps, sink)?;
         let pool = encoder.pool().context("the encoder has no pixel buffer pool")?;
         Ok(Arc::new(Pipe { mode: req.mode, encoder, pool: SendBox(pool), inflight: AtomicU32::new(0) }))
     }
@@ -220,7 +224,7 @@ impl MacBackend {
         if let Some(old) = self.retired.remove(&identity) {
             vdisplay::wait_gone(old, Duration::from_secs(2));
         }
-        VirtualDisplay::create_distinct(&name, req.width, req.height, req.hidpi, identity)
+        VirtualDisplay::create_distinct(&name, req.width, req.height, req.fps, req.hidpi, identity)
     }
 
     fn create(&mut self, req: &StreamRequest, sink: FrameSink) -> anyhow::Result<MacStream> {
@@ -255,6 +259,7 @@ impl MacBackend {
         let shared = Arc::new(Shared {
             width: req.width,
             height: req.height,
+            min_gap: min_gap(req.fps),
             packer: self.packer.clone(),
             pipe: Mutex::new(pipe),
             last: Mutex::new(None),
@@ -267,6 +272,7 @@ impl MacBackend {
             display_id,
             req.width,
             req.height,
+            req.fps,
             !self.client_cursor,
             Box::new(move |buf, t| cb.on_capture(buf, t)),
         )?;
@@ -318,7 +324,7 @@ impl MacStream {
     fn recapture(&mut self, target: u32, shows_cursor: bool) -> anyhow::Result<()> {
         self.capture.take();
         let cb = self.shared.clone();
-        let c = Capture::start(target, self.req.width, self.req.height, shows_cursor, Box::new(move |buf, t| cb.on_capture(buf, t)))?;
+        let c = Capture::start(target, self.req.width, self.req.height, self.req.fps, shows_cursor, Box::new(move |buf, t| cb.on_capture(buf, t)))?;
         self.capture = Some(c);
         self.display_id = target;
         Ok(())
@@ -340,6 +346,7 @@ fn same_display(a: &StreamRequest, b: &StreamRequest) -> bool {
         && a.slot == b.slot
         && a.receiver_id == b.receiver_id
         && a.hidpi == b.hidpi
+        && a.fps == b.fps
 }
 
 impl Backend for MacBackend {

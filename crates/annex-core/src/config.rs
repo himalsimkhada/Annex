@@ -139,6 +139,9 @@ pub struct SenderConfig {
     /// Receiver monitor id → HiDPI virtual display. Missing is on.
     #[serde(default)]
     pub hidpi: BTreeMap<String, bool>,
+    /// Receiver monitor id → frames per second. Missing is 60.
+    #[serde(default)]
+    pub fps: BTreeMap<String, u32>,
     /// Receiver monitor id → the last picture setting that showed on the PC
     /// for a while. Missing is the default setting.
     #[serde(default)]
@@ -156,11 +159,18 @@ pub struct SenderConfig {
 pub struct PictureSetting {
     pub resolution: ResolutionPref,
     pub hidpi: bool,
+    /// Frames per second picked (the PC monitor's refresh may lower it).
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+}
+
+fn default_fps() -> u32 {
+    crate::modes::DEFAULT_FPS
 }
 
 impl Default for PictureSetting {
     fn default() -> Self {
-        PictureSetting { resolution: ResolutionPref::default(), hidpi: true }
+        PictureSetting { resolution: ResolutionPref::default(), hidpi: true, fps: default_fps() }
     }
 }
 
@@ -177,6 +187,7 @@ impl SenderConfig {
             bitrate_kbps: BTreeMap::new(),
             resolution: BTreeMap::new(),
             hidpi: BTreeMap::new(),
+            fps: BTreeMap::new(),
             confirmed: BTreeMap::new(),
             trying: BTreeSet::new(),
         }
@@ -189,6 +200,7 @@ impl SenderConfig {
         PictureSetting {
             resolution: self.resolution.get(&key).copied().unwrap_or(d.resolution),
             hidpi: self.hidpi.get(&key).copied().unwrap_or(d.hidpi),
+            fps: self.fps.get(&key).copied().filter(|f| crate::modes::FPS_CHOICES.contains(f)).unwrap_or(d.fps),
         }
     }
 
@@ -204,7 +216,12 @@ impl SenderConfig {
         if p.hidpi == d.hidpi {
             self.hidpi.remove(&key);
         } else {
-            self.hidpi.insert(key, p.hidpi);
+            self.hidpi.insert(key.clone(), p.hidpi);
+        }
+        if p.fps == d.fps {
+            self.fps.remove(&key);
+        } else {
+            self.fps.insert(key, p.fps);
         }
     }
 
@@ -328,7 +345,7 @@ mod tests {
     fn picture_settings_roundtrip() {
         let mut c = SenderConfig::fresh();
         assert_eq!(c.picture(7), PictureSetting::default());
-        let p = PictureSetting { resolution: ResolutionPref::Native, hidpi: false };
+        let p = PictureSetting { resolution: ResolutionPref::Native, hidpi: false, fps: 30 };
         c.set_picture(7, p);
         c.confirmed.insert("7".into(), p);
         c.trying.insert("8".into());
@@ -337,6 +354,9 @@ mod tests {
         assert_eq!(back.confirmed_picture(7), p);
         assert!(back.trying.contains("8"));
         c.set_picture(7, PictureSetting::default());
-        assert!(c.resolution.is_empty() && c.hidpi.is_empty());
+        assert!(c.resolution.is_empty() && c.hidpi.is_empty() && c.fps.is_empty());
+        // A confirmed setting saved before frame rates existed is 60 fps.
+        let old: PictureSetting = toml::from_str("resolution = \"1440p\"\nhidpi = true").unwrap();
+        assert_eq!(old.fps, 60);
     }
 }

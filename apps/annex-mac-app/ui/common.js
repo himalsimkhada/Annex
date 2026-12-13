@@ -146,6 +146,7 @@ function monitorView(v, m) {
     bitrate: withPending(`${id}:bitrate`, m.bitrate_mbps ?? null),
     resolution: withPending(`${id}:resolution`, m.resolution),
     hidpi: withPending(`${id}:hidpi`, m.hidpi),
+    fps: withPending(`${id}:fps`, m.fps),
   };
 }
 async function setMonitor(id, key, value) {
@@ -153,8 +154,11 @@ async function setMonitor(id, key, value) {
   try {
     if (key === 'match') await invoke('set_mirror_match', { id, on: value });
     else if (key === 'bitrate') await invoke('set_bitrate', { id, mbps: value });
-    else if (key === 'resolution') await invoke('set_picture', { id, resolution: value, hidpi: null });
-    else if (key === 'hidpi') await invoke('set_picture', { id, resolution: null, hidpi: value });
+    else if (key === 'resolution' || key === 'hidpi' || key === 'fps') {
+      const args = { id, resolution: null, hidpi: null, fps: null };
+      args[key] = value;
+      await invoke('set_picture', args);
+    }
     else {
       const args = { id, enabled: null, mode: null, source: null };
       args[key] = value;

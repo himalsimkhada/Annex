@@ -37,6 +37,9 @@ pub struct StreamRequest {
     /// Virtual display renders at twice the pixels and is scaled down for
     /// the stream (Extend and matched Mirror only).
     pub hidpi: bool,
+    /// Frames per second: the virtual display's refresh, capture pacing and
+    /// the encoder's expected rate.
+    pub fps: u32,
 }
 
 /// Platform part of the sender. Called from the engine thread only.

@@ -107,7 +107,7 @@ fn generate(w: u32, h: u32, mode: VideoMode, frames: u32, kbps: Option<u32>, out
         VideoMode::Sharp => (w * 2, h * 2),
         VideoMode::Fast => (w, h),
     };
-    let kbps = kbps.unwrap_or_else(|| annex_core::modes::default_bitrate_kbps(w, h, mode));
+    let kbps = kbps.unwrap_or_else(|| annex_core::modes::default_bitrate_kbps(w, h, mode, annex_core::modes::DEFAULT_FPS));
     let params = "keyint=30:min-keyint=30:scenecut=0:open-gop=0:bframes=0:aud=1:repeat-headers=1:\
                   range=full:colorprim=bt709:transfer=bt709:colormatrix=bt709:log-level=error";
     let mut ff = Command::new("ffmpeg")

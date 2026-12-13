@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use annex_core::modes::effective_fps;
 use annex_core::resolution::{ResolutionPref, sharp_eligible, stream_size_for};
 use annex_proto::control::{ModePref, SourcePref, VideoMode};
 use annex_sender::{ConnState, Engine, EngineHandle, EngineOptions, PairingState};
@@ -54,6 +55,10 @@ struct MonitorView {
     trying: bool,
     /// What each resolution choice gives on this monitor.
     sizes: Vec<SizeView>,
+    /// Frame rate picked.
+    fps: u32,
+    /// What it runs at given the PC monitor's refresh.
+    fps_effective: u32,
 }
 
 #[derive(Serialize)]
@@ -79,6 +84,8 @@ struct StreamView {
     fec_percent: u8,
     fps_sent: f32,
     fps_presented: f32,
+    fps_target: u32,
+    encoder_behind: bool,
     loss_percent: f32,
     encode_ms: f32,
     e2e_ms: Option<f32>,
@@ -175,6 +182,8 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 resolution: s.pictures.get(&m.id).copied().unwrap_or_default().resolution.as_str(),
                 hidpi: s.pictures.get(&m.id).copied().unwrap_or_default().hidpi,
                 trying: s.trying.contains(&m.id),
+                fps: s.pictures.get(&m.id).copied().unwrap_or_default().fps,
+                fps_effective: effective_fps(s.pictures.get(&m.id).copied().unwrap_or_default().fps, m.refresh_mhz),
                 sizes: [ResolutionPref::P1080, ResolutionPref::P1440, ResolutionPref::Native]
                     .into_iter()
                     .map(|p| {
@@ -201,6 +210,8 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 fec_percent: t.fec_percent,
                 fps_sent: t.fps_sent,
                 fps_presented: t.fps_presented,
+                fps_target: t.fps_target,
+                encoder_behind: t.encoder_behind,
                 loss_percent: t.loss_percent,
                 encode_ms: t.encode_ms,
                 e2e_ms: t.e2e_ms,
@@ -270,13 +281,24 @@ fn set_bitrate(state: State<AppState>, id: String, mbps: Option<u32>) -> Result<
 }
 
 #[tauri::command]
-fn set_picture(state: State<AppState>, id: String, resolution: Option<String>, hidpi: Option<bool>) -> Result<(), String> {
+fn set_picture(
+    state: State<AppState>,
+    id: String,
+    resolution: Option<String>,
+    hidpi: Option<bool>,
+    fps: Option<u32>,
+) -> Result<(), String> {
     let id: u64 = id.parse().map_err(|_| "bad monitor id".to_string())?;
     let resolution = match resolution {
         Some(r) => Some(ResolutionPref::parse(&r).ok_or_else(|| format!("unknown resolution {r}"))?),
         None => None,
     };
-    state.engine.set_picture(id, resolution, hidpi);
+    if let Some(f) = fps
+        && !annex_core::modes::FPS_CHOICES.contains(&f)
+    {
+        return Err(format!("unsupported frame rate {f}"));
+    }
+    state.engine.set_picture(id, resolution, hidpi, fps);
     Ok(())
 }
 

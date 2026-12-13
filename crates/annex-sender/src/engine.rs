@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use annex_core::abr::AbrController;
 use annex_core::config::{self, PictureSetting, SenderConfig};
-use annex_core::modes::{EncoderBudget, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes};
+use annex_core::modes::{EncoderBudget, FPS_CHOICES, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes, effective_fps};
 use annex_core::resolution::{ResolutionPref, fit_within, stream_size_for};
 use annex_core::stats::us_since;
 use annex_proto::control::{
@@ -39,12 +39,14 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(4);
 const GRACE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Sharp is lowered to Fast after this many seconds in a row of the encoder
-/// not keeping up: frames skipped while busy, or encodes so slow a queue
-/// builds. A long but pipelined encode alone is fine.
-const SLOW_ENCODE_MS: f64 = 33.0;
+/// not keeping up: frames skipped while busy, or encodes longer than two
+/// frame intervals (a queue builds). A long but pipelined encode alone is fine.
+fn slow_encode_ms(fps: u32) -> f64 {
+    2000.0 / fps.max(1) as f64
+}
 const SLOW_SECS: u32 = 3;
 const MAX_SHAPES: usize = 32;
-/// A new resolution or HiDPI setting is kept once the PC has shown its
+/// A new resolution, frame rate or HiDPI setting is kept once the PC has shown its
 /// picture for this many seconds in a row.
 const TRIAL_OK_SECS: u32 = 10;
 /// ... and dropped for the last one that worked if that hasn't happened by then.
@@ -108,6 +110,11 @@ pub struct StreamStatus {
     pub fec_percent: u8,
     pub fps_sent: f32,
     pub fps_presented: f32,
+    /// The frame rate the stream runs at.
+    pub fps_target: u32,
+    /// The encoder has been skipping frames for a few seconds: it can't
+    /// keep this frame rate at this size.
+    pub encoder_behind: bool,
     pub loss_percent: f32,
     pub encode_ms: f32,
     pub e2e_ms: Option<f32>,
@@ -189,7 +196,7 @@ enum Cmd {
     SetClientCursor(bool),
     SetMirrorMatch { monitor_id: u64, on: bool },
     SetBitrate { monitor_id: u64, kbps: Option<u32> },
-    SetPicture { monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool> },
+    SetPicture { monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>, fps: Option<u32> },
     Shutdown(Sender<()>),
 }
 
@@ -258,12 +265,13 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::SetBitrate { monitor_id, kbps });
     }
 
-    /// Stream resolution and HiDPI for a monitor. A setting that hasn't
+    /// Stream resolution, HiDPI and frame rate for a monitor. A setting that hasn't
     /// worked before is tried: if the PC doesn't show its picture within
     /// [`TRIAL_TIMEOUT`], or Annex stops meanwhile, the monitor goes back to
     /// the last setting that worked.
-    pub fn set_picture(&self, monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>) {
-        let _ = self.cmd.send(Cmd::SetPicture { monitor_id, resolution, hidpi });
+    /// `fps` must be one of [`FPS_CHOICES`]; others are ignored.
+    pub fn set_picture(&self, monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>, fps: Option<u32>) {
+        let _ = self.cmd.send(Cmd::SetPicture { monitor_id, resolution, hidpi, fps });
     }
 
     /// Tells the PC goodbye and unplugs every display. Blocks up to a second.
@@ -297,6 +305,8 @@ struct Stream {
     rx: Option<ReceiverStreamStats>,
     fps_sent: f32,
     encode_ms: f32,
+    /// Seconds in a row the encoder skipped frames (any mode).
+    behind_secs: u32,
     slow_secs: u32,
     cursor_seq: u32,
     /// The PC has shown a frame since the stream (re)started.
@@ -514,6 +524,8 @@ impl<B: Backend> Engine<B> {
                     bitrate_cap_kbps: s.abr.cap_kbps(),
                     fec_percent: s.abr.fec_percent(),
                     fps_sent: s.fps_sent,
+                    fps_target: s.req.fps,
+                    encoder_behind: s.behind_secs >= SLOW_SECS,
                     fps_presented: rx.map(|r| r.frames_presented as f32).unwrap_or(0.0),
                     loss_percent: if got + lost > 0.0 { lost * 100.0 / (got + lost) } else { 0.0 },
                     encode_ms: s.encode_ms,
@@ -599,7 +611,7 @@ impl<B: Backend> Engine<B> {
                     self.reconcile();
                 }
             }
-            Cmd::SetPicture { monitor_id, resolution, hidpi } => {
+            Cmd::SetPicture { monitor_id, resolution, hidpi, fps } => {
                 let before = self.cfg.picture(monitor_id);
                 let mut p = before;
                 if let Some(r) = resolution {
@@ -608,8 +620,11 @@ impl<B: Backend> Engine<B> {
                 if let Some(h) = hidpi {
                     p.hidpi = h;
                 }
+                if let Some(f) = fps.filter(|f| FPS_CHOICES.contains(f)) {
+                    p.fps = f;
+                }
                 if p != before {
-                    tracing::info!(monitor = monitor_id, resolution = p.resolution.as_str(), hidpi = p.hidpi, "picture setting changed");
+                    tracing::info!(monitor = monitor_id, resolution = p.resolution.as_str(), hidpi = p.hidpi, fps = p.fps, "picture setting changed");
                     self.cfg.set_picture(monitor_id, p);
                     self.save_config();
                     self.reconcile();
@@ -946,6 +961,7 @@ impl<B: Backend> Engine<B> {
                 // While the Mac is hot, even a Sharp pin runs as Fast.
                 pinned: m.pinned_mode.pinned().filter(|p| !self.hot || *p == VideoMode::Fast),
                 force_fast: self.hot || self.force_fast.contains(&m.id),
+                fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
             })
             .collect();
         let assigned = assign_modes(&demands, &self.budget);
@@ -981,6 +997,7 @@ impl<B: Backend> Engine<B> {
                 mode: a.mode,
                 bitrate_kbps: kbps,
                 hidpi,
+                fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
             };
             let warning = a.warning.clone().or(p.note);
             match self.streams.get_mut(&m.id) {
@@ -1023,6 +1040,7 @@ impl<B: Backend> Engine<B> {
                             warning,
                             rx: None,
                             fps_sent: 0.0,
+                            behind_secs: 0,
                             encode_ms: 0.0,
                             slow_secs: 0,
                             cursor_seq: 0,
@@ -1054,7 +1072,7 @@ impl<B: Backend> Engine<B> {
             self.cfg.set_picture(id, good);
         }
         self.save_config();
-        self.alert("Annex stopped while trying a new resolution or HiDPI setting, so it went back to the last one that worked");
+        self.alert("Annex stopped while trying a new resolution, frame rate or HiDPI setting, so it went back to the last one that worked");
     }
 
     /// Starts a trial when a monitor's picture setting hasn't worked before.
@@ -1098,7 +1116,7 @@ impl<B: Backend> Engine<B> {
                 self.cfg.confirmed.insert(id.to_string(), p);
                 self.cfg.trying.remove(&id.to_string());
                 self.save_config();
-                tracing::info!(monitor = id, resolution = p.resolution.as_str(), hidpi = p.hidpi, "picture setting works");
+                tracing::info!(monitor = id, resolution = p.resolution.as_str(), hidpi = p.hidpi, fps = p.fps, "picture setting works");
             } else if since.elapsed() > TRIAL_TIMEOUT {
                 self.revert_trial(id, "the PC showed no picture with it");
             }
@@ -1168,6 +1186,7 @@ impl<B: Backend> Engine<B> {
         s.configured = session;
         s.slow_secs = 0;
         s.shown = false;
+        s.behind_secs = 0;
         let sink = FrameSink {
             stream_id: s.stream_id,
             shared: self.sink.clone(),
@@ -1189,7 +1208,7 @@ impl<B: Backend> Engine<B> {
             bitrate_kbps: req.bitrate_kbps,
             fec_percent: s.abr.fec_percent(),
         };
-        tracing::info!(stream = s.stream_id, monitor = %req.monitor_name, w = req.width, h = req.height, mode = req.mode.as_str(), "starting stream");
+        tracing::info!(stream = s.stream_id, monitor = %req.monitor_name, w = req.width, h = req.height, mode = req.mode.as_str(), fps = req.fps, "starting stream");
         match self.backend.start_stream(&req, sink) {
             Ok(()) => self.send(ControlMsg::StreamConfig(cfg)),
             Err(e) => {
@@ -1352,6 +1371,7 @@ impl<B: Backend> Engine<B> {
                 tracing::info!(
                     stream = s.stream_id,
                     mode = s.req.mode.as_str(),
+                    fps = s.req.fps,
                     captured = m.captured,
                     sent = m.sent,
                     shown = rx.map(|r| r.frames_presented).unwrap_or(0),
@@ -1363,9 +1383,17 @@ impl<B: Backend> Engine<B> {
                     "stream stats"
                 );
             }
-            // Spec 4.3: an encoder that can't keep Sharp at 60 fps drops to Fast.
+            // Spec 4.3: an encoder that can't keep Sharp at its frame rate drops to Fast.
             let skipping = m.captured >= 20 && m.sent * 10 < m.captured * 9;
-            let slow = skipping || encode.unwrap_or(0.0) > SLOW_ENCODE_MS;
+            let slow = skipping || encode.unwrap_or(0.0) > slow_encode_ms(s.req.fps);
+            if s.live.load(Ordering::Relaxed) && slow {
+                s.behind_secs += 1;
+                if s.behind_secs == SLOW_SECS {
+                    tracing::warn!(stream = s.stream_id, fps = s.req.fps, encode_ms = s.encode_ms, captured = m.captured, sent = m.sent, "encoder can't keep this frame rate");
+                }
+            } else {
+                s.behind_secs = 0;
+            }
             if s.req.mode == VideoMode::Sharp && s.live.load(Ordering::Relaxed) && slow {
                 s.slow_secs += 1;
                 if s.slow_secs == SLOW_SECS && self.force_fast.insert(s.req.monitor_id) {
@@ -1467,6 +1495,7 @@ fn same_picture(a: &StreamRequest, b: &StreamRequest) -> bool {
         && a.mode == b.mode
         && a.slot == b.slot
         && a.hidpi == b.hidpi
+        && a.fps == b.fps
 }
 
 fn describe(p: PictureSetting) -> String {
@@ -1475,5 +1504,5 @@ fn describe(p: PictureSetting) -> String {
         ResolutionPref::P1440 => "1440p",
         ResolutionPref::Native => "native resolution",
     };
-    format!("{res} with HiDPI {}", if p.hidpi { "on" } else { "off" })
+    format!("{res} at {} fps with HiDPI {}", p.fps, if p.hidpi { "on" } else { "off" })
 }

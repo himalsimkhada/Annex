@@ -179,8 +179,9 @@ pub struct Capture {
 unsafe impl Send for Capture {}
 
 impl Capture {
-    /// Captures `display_id` scaled to `width × height` BGRA at up to 120 fps.
-    pub fn start(display_id: u32, width: u32, height: u32, shows_cursor: bool, on_frame: FrameFn) -> anyhow::Result<Self> {
+    /// Captures `display_id` scaled to `width × height` BGRA at up to twice
+    /// `fps` (the backend paces it down to `fps`).
+    pub fn start(display_id: u32, width: u32, height: u32, fps: u32, shows_cursor: bool, on_frame: FrameFn) -> anyhow::Result<Self> {
         let display = find_display(display_id)?;
         unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new());
@@ -190,8 +191,8 @@ impl Capture {
             cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
             // Asking for exactly 1/60 makes SCK skip every other frame when
             // they arrive a little early, which halves a 60 Hz display to
-            // ~30 fps. Ask for more and let the backend pace to 60.
-            cfg.setMinimumFrameInterval(CMTime::new(1, 120));
+            // ~30 fps. Ask for twice the rate and let the backend pace it.
+            cfg.setMinimumFrameInterval(CMTime::new(1, (fps.max(30) * 2) as i32));
             // Room for the frame kept for keyframe resends, one waiting and two
             // being packed, without starving ScreenCaptureKit.
             cfg.setQueueDepth(6);
@@ -227,7 +228,7 @@ impl Capture {
                 None => {}
                 Some(e) => bail!("screen capture failed to start: {e}"),
             }
-            tracing::info!(display_id, width, height, "capture started");
+            tracing::info!(display_id, width, height, fps, "capture started");
             Ok(Capture { stream, cfg, output, _queue: queue })
         }
     }

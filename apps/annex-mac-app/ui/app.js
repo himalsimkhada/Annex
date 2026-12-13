@@ -366,6 +366,7 @@ function renderSettings(v, m) {
   setText($('mode-help'), help);
 
   renderResolution(v, m, p, s);
+  renderFps(v, m, p, s);
   renderBitrate(v, p, s);
 
   const mirror = p.source !== 'extend';
@@ -429,6 +430,31 @@ function renderResolution(v, m, p, s) {
     : p.hidpi
       ? 'The Mac draws the display at twice the pixels and scales it down, so text is smoother. Costs Mac GPU and battery.'
       : 'The Mac draws the display at the stream size. Lightest on the Mac.');
+}
+
+function renderFps(v, m, p, s) {
+  setSeg($('seg-fps'), String(p.fps));
+  const hz = Math.round(m.refresh_hz);
+  for (const b of $('seg-fps').querySelectorAll('button')) {
+    const f = Number(b.dataset.v);
+    b.disabled = hz > 0 && f > hz + 1;
+    setAttr(b, 'title', b.disabled ? `The PC monitor runs at ${hz} Hz` : null);
+  }
+  const live = s && s.live;
+  // What reaches the PC: fewer frames while the screen is still is normal.
+  setText($('fps-now'), live ? `${s.fps_presented.toFixed(0)} of ${s.fps_target} fps shown` : '');
+  const helps = {
+    30: 'Half the capture and encoding work of 60: saves battery. Fine for code and text; scrolling looks less smooth.',
+    60: 'The usual. Smooth for most work.',
+    90: 'Smoother motion, more encoder work and battery. Sharp holds 90 only at smaller sizes.',
+    120: 'Experimental. Runs as Fast only, and the encoder must finish each frame in 8 ms.',
+  };
+  let help = helps[p.fps] || helps[60];
+  if (m.fps_effective < p.fps) help += ` The PC monitor runs at ${hz} Hz, so this display runs at ${m.fps_effective} fps. Raise its refresh rate in Windows display settings to go higher.`;
+  if (live && s.encoder_behind) help += ` The Mac can’t encode ${s.fps_target} fps at this size: frames are being skipped. Try a lower frame rate or resolution.`;
+  else if (live) help += ' The count drops when the screen is still; move a window to test it.';
+  if (m.trying) help += ' Trying it: if the PC shows no picture in 40 seconds, Annex goes back to the last setting that worked.';
+  setText($('fps-help'), help);
 }
 
 function renderBitrate(v, p, s) {
@@ -710,6 +736,11 @@ $('seg-res').addEventListener('click', (e) => {
   const b = e.target.closest('button');
   const m = selectedMonitor();
   if (b && m) act(setMonitor(m.id, 'resolution', b.dataset.v));
+});
+$('seg-fps').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  const m = selectedMonitor();
+  if (b && m && !b.disabled) act(setMonitor(m.id, 'fps', Number(b.dataset.v)));
 });
 $('hidpi-switch').addEventListener('click', () => {
   const m = selectedMonitor();
