@@ -44,6 +44,9 @@ h1, h2, p { margin: 0; }
 @keyframes digit { from { transform: scale(.4) translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
 @keyframes shake { 10%, 90% { transform: translateX(-1px); } 20%, 80% { transform: translateX(2px); }
   30%, 50%, 70% { transform: translateX(-6px); } 40%, 60% { transform: translateX(6px); } }
+/* Window in the background or on battery: endless animations run one last
+   time and stop (see updateCalm in app.js). */
+.calm *, .calm *::before, .calm *::after { animation-iteration-count: 1 !important; }
 .rise { animation: rise .6s var(--ease) both; }
 .fade { animation: fade .45s ease both; }
 .expand { animation: expand .4s var(--ease) both; }

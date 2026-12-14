@@ -135,8 +135,20 @@ function attemptResult(v) {
   return fresh && (v.pairing === 'done' || v.pairing === 'failed') ? v.pairing : null;
 }
 
+// Endless decorative animations redraw the window 60 times a second, which
+// keeps the GPU busy. They run only while the window is in front and the Mac
+// is on power; otherwise they stop on their last frame.
+function updateCalm() {
+  const calm = !document.hasFocus() || document.hidden || !!(current && current.power_saving);
+  document.documentElement.classList.toggle('calm', calm);
+}
+window.addEventListener('focus', updateCalm);
+window.addEventListener('blur', updateCalm);
+document.addEventListener('visibilitychange', updateCalm);
+
 function render(v) {
   current = v;
+  updateCalm();
   const paired = v.state !== 'not_paired';
   const result = attemptResult(v);
   if (result === 'failed') {
