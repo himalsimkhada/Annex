@@ -9,6 +9,7 @@
 mod advisor;
 mod engine;
 mod relief;
+mod sharp_pick;
 mod sink;
 mod transport;
 

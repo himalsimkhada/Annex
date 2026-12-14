@@ -94,6 +94,8 @@ struct StreamView {
     /// One-click fixes while it can't keep up with what the user picked.
     suggest_fast: bool,
     suggest_fps: Option<u32>,
+    /// On Automatic: why this display is Sharp or Fast right now.
+    auto_why: Option<String>,
     encoder_behind: bool,
     /// Stages, ms: capture → pack → encode on the Mac, then the PC's.
     /// Missing PC numbers are `None`.
@@ -260,6 +262,7 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
                 lowered_1080: t.lowered_1080,
                 suggest_fast: t.suggest_fast,
                 suggest_fps: t.suggest_fps,
+                auto_why: t.auto_why.clone(),
                 encoder_behind: t.encoder_behind,
                 capture_ms: t.capture_ms,
                 pack_ms: t.pack_ms,

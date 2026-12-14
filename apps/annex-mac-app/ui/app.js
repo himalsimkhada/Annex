@@ -372,7 +372,7 @@ function renderDisplays(v) {
 }
 
 const MODE_HELP = {
-  auto: 'Annex picks for you: the first monitor that’s on gets Sharp, the others Fast. It uses Fast when the Mac can’t keep up or runs on battery.',
+  auto: 'Annex picks for you from what it measures: Sharp for a display showing text that the Mac encodes easily (usually the smaller one), Fast for video and motion, or when the GPU, the network or the battery needs saving. It switches at a still moment, never more than every few minutes.',
   sharp: 'Exact colour (4:4:4). Best for text, code and interface.',
   fast: 'Plain 4:2:0 at a lower bitrate. Best for video and motion.',
 };
@@ -401,6 +401,7 @@ function renderSettings(v, m) {
   setStyle($('eff-label'), 'color', s && s.mode === 'Sharp' ? SHARP : 'var(--muted)');
   let help = MODE_HELP[p.mode] || MODE_HELP.auto;
   if (p.mode === 'auto' && live) help += ` This one is ${s.mode} right now.`;
+  if (p.mode === 'auto' && live && s.auto_why && !v.power_saving) help += ` ${s.auto_why}.`;
   if (p.mode === 'auto' && v.power_saving) help += ' On battery now, so it uses Fast.';
   setText($('mode-help'), help);
 

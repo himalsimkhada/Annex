@@ -87,6 +87,9 @@ pub struct MonitorDemand {
     /// Runtime measurement says Sharp can't be sustained on this stream.
     pub force_fast: bool,
     pub fps: u32,
+    /// On Automatic: the sender chose this display for Sharp, from what it
+    /// measured (see the sender's sharp_pick).
+    pub auto_sharp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,8 +124,8 @@ pub fn default_bitrate_kbps(w: u32, h: u32, mode: VideoMode, fps: u32) -> u32 {
     ((base * scale * rate) as u32).clamp(MIN_KBPS, MAX_KBPS)
 }
 
-/// Default: the most important display is Sharp (if eligible), others Fast.
-/// Pins are honoured. If the total exceeds the budget, the lowest-priority
+/// Pins are honoured; displays on Automatic are Sharp only where the sender
+/// chose it (`auto_sharp`), and never alongside a display picked as Sharp. If the total exceeds the budget, the lowest-priority
 /// unpinned Sharp streams drop to Fast; pinned Sharp streams that still don't
 /// fit keep Sharp and carry a warning instead of silently dropping frames.
 pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<ModeAssignment> {
@@ -130,7 +133,7 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
     order.sort_by_key(|m| (m.priority, m.monitor_id));
 
     let mut out: Vec<ModeAssignment> = Vec::with_capacity(order.len());
-    let mut first_auto_done = false;
+    let pinned_sharp = order.iter().any(|m| m.pinned == Some(VideoMode::Sharp) && sharp_eligible(m.stream_w, m.stream_h));
     for m in &order {
         // The only hard limit: the doubled Sharp frame must fit HEVC. Frame
         // rate never decides it; a Sharp pick that can't keep up gets a
@@ -147,11 +150,7 @@ pub fn assign_modes(monitors: &[MonitorDemand], budget: &EncoderBudget) -> Vec<M
                 Some(format!("The encoder can't keep Sharp at {} fps on this display", m.fps)),
             ),
             Some(VideoMode::Sharp) => (VideoMode::Sharp, None),
-            None => {
-                let sharp = !first_auto_done && eligible && !m.force_fast;
-                first_auto_done = true;
-                (if sharp { VideoMode::Sharp } else { VideoMode::Fast }, None)
-            }
+            None => (if m.auto_sharp && !pinned_sharp && eligible && !m.force_fast { VideoMode::Sharp } else { VideoMode::Fast }, None),
         };
         out.push(ModeAssignment {
             monitor_id: m.monitor_id,
@@ -196,7 +195,7 @@ mod tests {
     use super::*;
 
     fn mon(id: u64, w: u32, prio: u8, pinned: Option<VideoMode>) -> MonitorDemand {
-        MonitorDemand { monitor_id: id, stream_w: w, stream_h: 1080, priority: prio, pinned, force_fast: false, fps: 60 }
+        MonitorDemand { monitor_id: id, stream_w: w, stream_h: 1080, priority: prio, pinned, force_fast: false, fps: 60, auto_sharp: prio == 0 }
     }
 
     #[test]
@@ -208,6 +207,20 @@ mod tests {
         assert_eq!(a[2].mode, VideoMode::Fast);
         assert_eq!(a[0].bitrate_kbps, 80_000);
         assert_eq!(a[1].bitrate_kbps, 40_000);
+    }
+
+    #[test]
+    fn auto_sharp_follows_the_senders_choice() {
+        let big = MonitorDemand { stream_h: 1440, auto_sharp: false, ..mon(1, 2560, 0, None) };
+        let small = MonitorDemand { auto_sharp: true, ..mon(2, 1920, 1, None) };
+        let a = assign_modes(&[big.clone(), small.clone()], &EncoderBudget::single_engine());
+        assert_eq!((a[0].mode, a[1].mode), (VideoMode::Fast, VideoMode::Sharp));
+        // None chosen: both Fast.
+        let a = assign_modes(&[big.clone(), MonitorDemand { auto_sharp: false, ..small.clone() }], &EncoderBudget::single_engine());
+        assert_eq!((a[0].mode, a[1].mode), (VideoMode::Fast, VideoMode::Fast));
+        // A display picked as Sharp: the chosen one on Automatic stays Fast.
+        let a = assign_modes(&[MonitorDemand { pinned: Some(VideoMode::Sharp), ..big }, small], &EncoderBudget::single_engine());
+        assert_eq!((a[0].mode, a[1].mode), (VideoMode::Sharp, VideoMode::Fast));
     }
 
     #[test]

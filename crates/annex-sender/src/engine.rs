@@ -31,6 +31,7 @@ use serde::Serialize;
 
 use crate::advisor::{Advice, Facts, MonitorFacts, advise};
 use crate::relief::{Ctx as ReliefCtx, LAG_SECS, OVERLOAD_LAG_SECS, Relief, Step};
+use crate::sharp_pick::{Candidate as SharpCandidate, Ctx as SharpCtx, SharpPicker};
 use crate::sink::{CursorEvent, CursorSink, FrameSink, SinkShared, StreamMeters};
 use crate::transport::{self, FecTable, SendMeters, Transport, TransportCmd};
 use crate::{Backend, StreamRequest};
@@ -142,6 +143,8 @@ pub struct StreamStatus {
     /// (shown as one-click buttons). Annex only applies them itself on overload.
     pub suggest_fast: bool,
     pub suggest_fps: Option<u32>,
+    /// On Automatic: why this display is Sharp or Fast right now.
+    pub auto_why: Option<String>,
     /// Sender stages, ms (per-second means).
     pub capture_ms: f32,
     pub pack_ms: f32,
@@ -441,6 +444,12 @@ pub struct Engine<B: Backend> {
     /// GPU busy percent, last minute.
     gpu_hist: VecDeque<u8>,
     dismissed: HashSet<String>,
+    /// Which display Automatic gives Sharp to.
+    sharp_pick: SharpPicker,
+    /// Changed frames per second, per monitor, last half minute.
+    motion: HashMap<u64, VecDeque<u32>>,
+    /// Measured Sharp encode time per monitor, and when.
+    sharp_ms: HashMap<u64, (f32, Instant)>,
     /// Recent ping round trips, µs.
     rtts: VecDeque<u64>,
     /// Seconds since start, for periodic stats in the log.
@@ -523,6 +532,9 @@ impl<B: Backend> Engine<B> {
             step_log: HashMap::new(),
             gpu_hist: VecDeque::new(),
             dismissed: HashSet::new(),
+            sharp_pick: SharpPicker::default(),
+            motion: HashMap::new(),
+            sharp_ms: HashMap::new(),
             rtts: VecDeque::new(),
             seconds: 0,
             shapes: VecDeque::new(),
@@ -647,6 +659,12 @@ impl<B: Backend> Engine<B> {
                     suggest_fast: lagging && pinned_sharp && s.req.mode == VideoMode::Sharp,
                     suggest_fps: (lagging && picked_fps != AUTO_FPS && fps_now > 30)
                         .then(|| annex_core::modes::lower_fps(fps_now)),
+                    auto_why: self
+                        .monitors
+                        .iter()
+                        .find(|m| m.id == s.req.monitor_id)
+                        .filter(|m| m.pinned_mode == ModePref::Auto)
+                        .and_then(|_| self.sharp_pick.why().map(str::to_string)),
                     capture_ms: s.capture_ms,
                     pack_ms: s.pack_ms,
                     send_kbps: s.send_kbps,
@@ -1174,6 +1192,8 @@ impl<B: Backend> Engine<B> {
 
         let mut matched = HashSet::new();
         let pictures: Vec<Picture> = wanted.iter().map(|m| self.picture_for(m, &mut matched)).collect();
+        let (cands, ctx) = self.sharp_candidates();
+        let auto_sharp = self.sharp_pick.choice(&cands, &ctx);
         let demands: Vec<MonitorDemand> = wanted
             .iter()
             .zip(&pictures)
@@ -1190,6 +1210,7 @@ impl<B: Backend> Engine<B> {
                     // Auto runs as Fast while lowered, and on battery.
                     force_fast: relief.is_some_and(|r| r.fast()) || (self.power_saving && pinned.is_none()),
                     fps: effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz),
+                    auto_sharp: auto_sharp == Some(m.id),
                 }
             })
             .collect();
@@ -1518,6 +1539,84 @@ impl<B: Backend> Engine<B> {
         rebuild
     }
 
+    /// Records how much each display is changing, and what Sharp costs it.
+    fn note_motion(&mut self, samples: &[(u64, u32, VideoMode, f32)]) {
+        let now = Instant::now();
+        for &(id, captured, mode, encode_ms) in samples {
+            let h = self.motion.entry(id).or_default();
+            if h.len() == 30 {
+                h.pop_front();
+            }
+            h.push_back(captured);
+            // A few frames a second give a fair encode time.
+            if mode == VideoMode::Sharp && captured >= 5 && encode_ms > 0.0 {
+                let e = self.sharp_ms.entry(id).or_insert((encode_ms, now));
+                *e = (e.0 * 0.8 + encode_ms * 0.2, now);
+            }
+        }
+        self.motion.retain(|id, _| self.streams.contains_key(id));
+        // An old measurement says little about now.
+        self.sharp_ms.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(10 * 60));
+    }
+
+    /// The displays on Automatic that could run Sharp, and what bears on it.
+    fn sharp_candidates(&self) -> (Vec<SharpCandidate>, SharpCtx) {
+        let now = Instant::now();
+        let picked_sharp = self.monitors.iter().any(|m| m.enabled && m.pinned_mode == ModePref::Sharp);
+        let mut cands = Vec::new();
+        for m in self.monitors.iter().filter(|m| m.enabled && m.pinned_mode == ModePref::Auto && !picked_sharp) {
+            let relief = self.relief.get(&m.id);
+            // Fast anyway: on battery, or lowered by overload protection.
+            if self.power_saving || relief.is_some_and(|r| r.fast()) {
+                continue;
+            }
+            let (w, h) = match self.streams.get(&m.id) {
+                Some(s) => (s.req.width, s.req.height),
+                None => {
+                    let res = if relief.is_some_and(|r| r.p1080()) { ResolutionPref::P1080 } else { self.cfg.picture(m.id).resolution };
+                    stream_size_for(m.native_w, m.native_h, res)
+                }
+            };
+            if !annex_core::sharp_eligible(w, h) {
+                continue;
+            }
+            let mut fps = effective_fps(self.cfg.picture(m.id).fps, m.refresh_mhz);
+            if let Some(cap) = relief.and_then(|r| r.fps_cap()) {
+                fps = fps.min(cap);
+            }
+            let hist = self.motion.get(&m.id);
+            cands.push(SharpCandidate {
+                id: m.id,
+                name: m.name.clone(),
+                pixels: w as u64 * h as u64,
+                fps,
+                motion: hist.filter(|h| !h.is_empty()).map_or(0.0, |h| h.iter().sum::<u32>() as f32 / h.len() as f32),
+                recent_frames: hist.map_or(0, |h| h.iter().rev().take(2).sum()),
+                sharp_ms: self.sharp_ms.get(&m.id).map(|(ms, _)| *ms),
+            });
+        }
+        let recent: Vec<u8> = self.gpu_hist.iter().rev().take(30).copied().collect();
+        let sending: u32 = self.streams.values().map(|s| s.send_kbps).sum();
+        let ctx = SharpCtx {
+            gpu_avg: (recent.len() >= 10).then(|| (recent.iter().map(|g| *g as u32).sum::<u32>() / recent.len() as u32) as u8),
+            link_tight: self.link_limit.kbps(now).is_some_and(|k| sending as f64 >= k as f64 * 0.8),
+        };
+        (cands, ctx)
+    }
+
+    /// Once a second: moves Sharp between displays on Automatic when what
+    /// Annex measures has clearly changed. True when streams must change.
+    fn update_sharp_pick(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        let (cands, ctx) = self.sharp_candidates();
+        let Some(new) = self.sharp_pick.update(&cands, &ctx, Instant::now()) else { return false };
+        let name = new.and_then(|id| self.monitors.iter().find(|m| m.id == id)).map_or("none", |m| m.name.as_str());
+        tracing::info!(sharp = name, why = self.sharp_pick.why().unwrap_or(""), "Automatic: Sharp moves");
+        true
+    }
+
     /// Every few seconds: what the advisor suggests from what was measured.
     fn update_advice(&mut self) {
         for log in self.step_log.values_mut() {
@@ -1766,6 +1865,7 @@ impl<B: Backend> Engine<B> {
         let bytes = std::mem::take(&mut *self.send_meters.bytes.lock().unwrap());
         let mut report = Vec::new();
         let mut reassign = false;
+        let mut samples = Vec::new();
         self.seconds += 1;
         let log_stats = self.seconds % 10 == 0;
         for s in self.streams.values_mut() {
@@ -1777,6 +1877,7 @@ impl<B: Backend> Engine<B> {
             s.send_kbps = (bytes.get(&s.stream_id).copied().unwrap_or(0) * 8 / 1000) as u32;
             s.fps_sent = m.sent as f32;
             s.encode_ms = encode.unwrap_or(0.0) as f32;
+            samples.push((s.req.monitor_id, m.captured, s.req.mode, s.encode_ms));
             if log_stats {
                 let rx = s.rx.as_ref();
                 tracing::info!(
@@ -1869,6 +1970,8 @@ impl<B: Backend> Engine<B> {
             self.update_advice();
         }
         reassign |= self.manage_load();
+        self.note_motion(&samples);
+        reassign |= self.update_sharp_pick();
         self.check_trials();
         if reassign {
             self.reconcile();
