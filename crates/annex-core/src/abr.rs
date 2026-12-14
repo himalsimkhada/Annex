@@ -27,9 +27,12 @@ const LOSS_CLEAN: f64 = 0.001;
 pub const CEILING_MARGIN: f64 = 0.85;
 /// Clean seconds before the ceiling is tested 10 % higher.
 const PROBE_SECS: u32 = 300;
-/// After a back-off, loss reports arrive a second or two late and the
-/// network still drains: these seconds count as the same hiccup.
-const HICCUP_SECS: u32 = 3;
+/// After a back-off, loss reports arrive late (bunched up when the network
+/// is jammed) and the queue still drains: loss within this time is the
+/// same hiccup.
+const HICCUP: Duration = Duration::from_secs(3);
+/// With no known limit, a stream starts here and climbs to its target.
+pub const GENTLE_START_KBPS: u32 = 30_000;
 /// Lag this far above the recent best counts as a filling queue.
 const LAG_RISE_MS: f32 = 20.0;
 const LAG_SECS: u32 = 3;
@@ -52,8 +55,8 @@ pub struct AbrController {
     lag_cooldown: u32,
     /// The last change was for lag, not loss.
     lag_backoff: bool,
-    /// Seconds left in which further loss is the same hiccup.
-    hiccup_secs: u32,
+    /// Until when further loss is the same hiccup.
+    hiccup_until: Option<Instant>,
     /// This stream's share of what the link carries, if it's limited.
     share_kbps: Option<u32>,
 }
@@ -72,7 +75,7 @@ impl AbrController {
             lag_secs: 0,
             lag_cooldown: 0,
             lag_backoff: false,
-            hiccup_secs: 0,
+            hiccup_until: None,
             share_kbps: None,
         }
     }
@@ -86,6 +89,11 @@ impl AbrController {
     /// when it was sending enough for the network to matter. Returns the
     /// new `(bitrate, fec)` when they change.
     pub fn on_report_lag(&mut self, loss_ratio: f64, lag_ms: Option<f32>) -> Option<(u32, u8)> {
+        self.on_report_lag_at(loss_ratio, lag_ms, Instant::now())
+    }
+
+    /// [`Self::on_report_lag`] at a given time (for tests).
+    pub fn on_report_lag_at(&mut self, loss_ratio: f64, lag_ms: Option<f32>, now: Instant) -> Option<(u32, u8)> {
         self.lag_backoff = false;
         if loss_ratio <= LOSS_BAD
             && let Some(lag) = lag_ms
@@ -117,7 +125,13 @@ impl AbrController {
         } else {
             self.lag_secs = 0;
         }
-        self.on_report(loss_ratio)
+        self.on_report_at(loss_ratio, now)
+    }
+
+    /// Starts at `kbps` (when nothing is known about the link) and climbs
+    /// to the target from there, without treating it as a ceiling.
+    pub fn start_at(&mut self, kbps: u32) {
+        self.bitrate_kbps = self.bitrate_kbps.min(kbps.max(MIN_KBPS));
     }
 
     /// Starts no higher than `kbps`, a rate learned to be safe on this link
@@ -180,14 +194,16 @@ impl AbrController {
 
     /// Feeds one second of loss. Returns the new `(bitrate, fec)` when they change.
     pub fn on_report(&mut self, loss_ratio: f64) -> Option<(u32, u8)> {
+        self.on_report_at(loss_ratio, Instant::now())
+    }
+
+    /// [`Self::on_report`] at a given time (for tests).
+    pub fn on_report_at(&mut self, loss_ratio: f64, now: Instant) -> Option<(u32, u8)> {
         let before = (self.bitrate_kbps, self.fec_percent);
-        if self.hiccup_secs > 0 {
-            self.hiccup_secs -= 1;
-            if loss_ratio > LOSS_BAD {
-                self.clean_secs = 0;
-                self.bad_secs = 0;
-                return None;
-            }
+        if loss_ratio > LOSS_BAD && self.hiccup_until.is_some_and(|t| now < t) {
+            self.clean_secs = 0;
+            self.bad_secs = 0;
+            return None;
         }
         if loss_ratio > LOSS_BAD {
             self.clean_secs = 0;
@@ -195,7 +211,7 @@ impl AbrController {
             self.ceiling_clean_secs = 0;
             if self.bad_secs >= 2 {
                 self.bad_secs = 0;
-                self.hiccup_secs = HICCUP_SECS;
+                self.hiccup_until = Some(now + HICCUP);
                 self.ceiling_kbps = Some(self.bitrate_kbps);
                 self.bitrate_kbps = ((self.bitrate_kbps as f64 * 0.8) as u32).max(MIN_KBPS);
                 self.fec_percent = (self.fec_percent + 5).min(MAX_ADAPTIVE_FEC);
@@ -241,6 +257,8 @@ pub struct LinkLimit {
     set_at: Option<Instant>,
     lowered_at: Option<Instant>,
     clean_secs: u32,
+    /// Remembered from an earlier run, not measured in this one.
+    seeded: bool,
 }
 
 /// Losses this soon after a stream starts say nothing about the link.
@@ -250,6 +268,21 @@ const TTL: Duration = Duration::from_secs(30 * 60);
 const RAISE_SECS: u32 = 120;
 
 impl LinkLimit {
+    /// Starts from a limit remembered from an earlier run.
+    pub fn seed(&mut self, kbps: u32, now: Instant) {
+        *self = LinkLimit { kbps: Some(kbps), set_at: Some(now), seeded: true, ..Default::default() };
+    }
+
+    /// Drops a remembered limit that turned out to be for another link.
+    /// A limit measured in this run stays.
+    pub fn forget_seeded(&mut self) -> bool {
+        let was = self.seeded;
+        if was {
+            *self = LinkLimit::default();
+        }
+        was
+    }
+
     pub fn kbps(&self, now: Instant) -> Option<u32> {
         self.kbps.filter(|_| self.set_at.is_some_and(|t| now.duration_since(t) < TTL))
     }
@@ -270,6 +303,7 @@ impl LinkLimit {
         self.kbps = Some(new);
         self.set_at = Some(now);
         self.lowered_at = Some(now);
+        self.seeded = false;
         Some(new)
     }
 
@@ -289,6 +323,7 @@ impl LinkLimit {
         self.clean_secs = 0;
         self.kbps = Some(new);
         self.set_at = Some(now);
+        self.seeded = false;
         Some(new)
     }
 }
@@ -378,31 +413,56 @@ mod tests {
 
     #[test]
     fn one_hiccup_counts_once_and_keeps_the_floor() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut a = AbrController::new(30_000, 70_000);
-        a.on_report(0.3);
-        assert_eq!(a.on_report(0.3), Some((24_000, 15)));
-        // Reports of the same hiccup, arriving late: no second back-off.
-        assert_eq!(a.on_report(0.1), None);
-        assert_eq!(a.on_report(0.1), None);
+        a.on_report_at(0.3, at(0));
+        assert_eq!(a.on_report_at(0.3, at(1000)), Some((24_000, 15)));
+        // Reports of the same hiccup, bunched up and late: no second back-off.
+        assert_eq!(a.on_report_at(0.1, at(1300)), None);
+        assert_eq!(a.on_report_at(0.1, at(1600)), None);
+        assert_eq!(a.on_report_at(0.1, at(3900)), None);
         assert_eq!(a.bitrate_kbps(), 24_000);
-        // A new one later backs off again; recovery stops at 85 % of 24.
-        a.on_report(0.0);
-        a.on_report(0.2);
-        assert_eq!(a.on_report(0.2), Some((20_000, 20)));
-        for _ in 0..30 {
-            a.on_report(0.0);
+        // A new one after 3 s backs off again; recovery stops at 85 % of 24.
+        a.on_report_at(0.2, at(5000));
+        assert_eq!(a.on_report_at(0.2, at(6000)), Some((20_000, 20)));
+        for n in 0..30 {
+            a.on_report_at(0.0, at(7000 + n * 1000));
         }
         assert_eq!(a.bitrate_kbps(), 20_400);
         // Struck at 20.4: 85 % would be 17.3, but it holds the 20 floor.
-        for _ in 0..4 {
-            a.on_report(0.0);
-        }
-        a.on_report(0.2);
-        assert_eq!(a.on_report(0.2), Some((20_000, 19)));
-        for _ in 0..30 {
-            a.on_report(0.0);
+        a.on_report_at(0.2, at(40_000));
+        assert_eq!(a.on_report_at(0.2, at(41_000)), Some((20_000, 19)));
+        for n in 0..30 {
+            a.on_report_at(0.0, at(42_000 + n * 1000));
         }
         assert_eq!(a.bitrate_kbps(), 20_000);
+    }
+
+    #[test]
+    fn gentle_start_climbs_to_the_target() {
+        let mut a = AbrController::new(71_000, 71_000);
+        a.start_at(GENTLE_START_KBPS);
+        assert_eq!(a.bitrate_kbps(), 30_000);
+        for _ in 0..60 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 71_000);
+    }
+
+    #[test]
+    fn remembered_limit_until_measured() {
+        let now = Instant::now();
+        let mut l = LinkLimit::default();
+        l.seed(60_000, now);
+        assert_eq!(l.kbps(now), Some(60_000));
+        assert!(l.forget_seeded());
+        assert_eq!(l.kbps(now), None);
+        // Measured in this run: kept even if the link name changes later.
+        l.seed(60_000, now);
+        l.on_clean(70_000, now);
+        assert!(!l.forget_seeded());
+        assert_eq!(l.kbps(now), Some(70_000));
     }
 
     #[test]

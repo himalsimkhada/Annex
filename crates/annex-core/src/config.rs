@@ -156,6 +156,20 @@ pub struct SenderConfig {
     /// restart of Annex).
     #[serde(default = "default_true")]
     pub fast_direct_capture: bool,
+    /// What the link to the PC carried before it lost packets, last time,
+    /// so a restart starts below it instead of finding it the hard way.
+    #[serde(default)]
+    pub link_memory: Option<LinkMemory>,
+}
+
+/// A link limit learned earlier.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LinkMemory {
+    pub kbps: u32,
+    /// "Wi-Fi (en0)", "Ethernet (en7)"…; a different link forgets it.
+    pub link: Option<String>,
+    /// When it was learned, seconds since the Unix epoch.
+    pub at: u64,
 }
 
 /// The per-monitor settings that change the virtual display or the encoded
@@ -197,6 +211,7 @@ impl SenderConfig {
             confirmed: BTreeMap::new(),
             trying: BTreeSet::new(),
             fast_direct_capture: true,
+            link_memory: None,
         }
     }
 

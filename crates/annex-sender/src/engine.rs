@@ -62,6 +62,8 @@ const GPU_BUSY_SECS: u32 = 5;
 /// Below this the GPU counts as fine again.
 const GPU_OK_PERCENT: u8 = 85;
 /// A link limit learned this long ago no longer says much.
+/// How long a remembered link limit is trusted after a restart.
+const LINK_MEMORY_SECS: u64 = 24 * 3600;
 /// A stream sending less than this has too little traffic for its lag to
 /// say anything about the network.
 const LAG_MIN_KBPS: u32 = 10_000;
@@ -439,6 +441,8 @@ pub struct Engine<B: Backend> {
     link_limit: LinkLimit,
     /// When a stream last (re)started: losses just after say nothing about the link.
     stream_started: Option<Instant>,
+    /// When the link limit was last saved.
+    link_saved: Option<Instant>,
     /// Steps overload protection took, per monitor, for the advisor.
     step_log: HashMap<u64, VecDeque<(Instant, Step)>>,
     /// GPU busy percent, last minute.
@@ -529,6 +533,7 @@ impl<B: Backend> Engine<B> {
             gpu_busy_secs: 0,
             link_limit: LinkLimit::default(),
             stream_started: None,
+            link_saved: None,
             step_log: HashMap::new(),
             gpu_hist: VecDeque::new(),
             dismissed: HashSet::new(),
@@ -888,6 +893,7 @@ impl<B: Backend> Engine<B> {
                 } else {
                     tracing::info!(%video, receiver = %name, "connected");
                     self.st.message = None;
+                    self.recall_link_limit();
                 }
             }
             Ev::ConnectFailed(why) => {
@@ -926,6 +932,11 @@ impl<B: Backend> Engine<B> {
             Ev::Link { session, name } => {
                 if self.session.as_ref().map(|s| s.id) == Some(session) {
                     tracing::info!(link = name.as_deref().unwrap_or("unknown"), "link to the PC");
+                    // A limit remembered for another link says nothing about this one.
+                    let other = self.cfg.link_memory.as_ref().is_some_and(|m| m.link.is_some() && name.is_some() && m.link != name);
+                    if other && self.link_limit.forget_seeded() {
+                        tracing::info!("the remembered limit was for another link: measuring again");
+                    }
                     self.st.link = name;
                 }
             }
@@ -1124,6 +1135,7 @@ impl<B: Backend> Engine<B> {
         let now = Instant::now();
         let settling = self.stream_started.is_some_and(|t| now.duration_since(t) < annex_core::abr::SETTLE);
         let mut any_loss = false;
+        let mut remember = None;
         for r in list {
             let Some(s) = self.streams.values_mut().find(|s| s.stream_id == r.stream_id) else { continue };
             let total = r.packets_received + r.packets_lost;
@@ -1141,6 +1153,7 @@ impl<B: Backend> Engine<B> {
                         && let Some(limit) = self.link_limit.on_loss(sending, settling, now)
                     {
                         tracing::info!(kbps = limit, sending, "the link lost packets: limit for all displays");
+                        remember = Some((limit, true));
                     }
                     tracing::info!(stream = s.stream_id, kbps, fec, loss, "bitrate adapted");
                     self.backend.set_bitrate(s.stream_id, kbps);
@@ -1155,7 +1168,36 @@ impl<B: Backend> Engine<B> {
             && let Some(limit) = self.link_limit.on_clean(sending, now)
         {
             tracing::info!(kbps = limit, "the link carries more: limit for all displays raised");
+            remember = Some((limit, false));
         }
+        if let Some((kbps, dropped)) = remember {
+            self.remember_link_limit(kbps, dropped);
+        }
+    }
+
+    /// At connect: starts from the limit learned in the last day, so a
+    /// restart doesn't send more than the link carries before it finds out.
+    fn recall_link_limit(&mut self) {
+        let now = Instant::now();
+        if self.link_limit.kbps(now).is_some() {
+            return;
+        }
+        let Some(m) = self.cfg.link_memory.clone() else { return };
+        if unix_now().saturating_sub(m.at) < LINK_MEMORY_SECS {
+            tracing::info!(kbps = m.kbps, link = m.link.as_deref().unwrap_or("unknown"), "starting below the link limit remembered from before");
+            self.link_limit.seed(m.kbps, now);
+        }
+    }
+
+    /// Saves the link limit for the next start: at once when it dropped,
+    /// at most once a minute when it rose.
+    fn remember_link_limit(&mut self, kbps: u32, dropped: bool) {
+        if !dropped && self.link_saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.link_saved = Some(Instant::now());
+        self.cfg.link_memory = Some(annex_core::config::LinkMemory { kbps, link: self.st.link.clone(), at: unix_now() });
+        self.save_config();
     }
 
     // ----- streams ------------------------------------------------------
@@ -1286,8 +1328,11 @@ impl<B: Backend> Engine<B> {
                 Some(s) => {
                     s.req = StreamRequest { stream_id: s.stream_id, ..req };
                     s.abr = AbrController::new(kbps, kbps);
-                    if let Some(share) = link_share {
-                        s.abr.start_below(share);
+                    match link_share {
+                        Some(share) => s.abr.start_below(share),
+                        // Nothing known about the link: start low and climb,
+                        // rather than flood it and freeze both displays.
+                        None => s.abr.start_at(annex_core::abr::GENTLE_START_KBPS),
                     }
                     s.warning = warning;
                     s.downgraded = a.downgraded;
@@ -1296,8 +1341,9 @@ impl<B: Backend> Engine<B> {
                 None => {
                     let stream_id = self.free_stream_id();
                     let mut abr = AbrController::new(kbps, kbps);
-                    if let Some(share) = link_share {
-                        abr.start_below(share);
+                    match link_share {
+                        Some(share) => abr.start_below(share),
+                        None => abr.start_at(annex_core::abr::GENTLE_START_KBPS),
                     }
                     self.streams.insert(
                         m.id,
@@ -2079,4 +2125,8 @@ fn describe(p: PictureSetting) -> String {
 /// starts past an earlier run's count, which grows far slower (~125 a second).
 fn cursor_seq_start() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u32)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
