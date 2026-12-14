@@ -184,6 +184,10 @@ impl Pipeline {
         match m {
             PipeMsg::Attach(cfg) => {
                 let id = cfg.stream_id;
+                // A new stream (the Mac may have restarted) numbers its
+                // cursor updates afresh: forget the old count, or every new
+                // update looks stale and the cursor never shows.
+                self.cursor = None;
                 let reuse = self.stream.as_ref().map(|s| s.cfg.stream_id == id).unwrap_or(false);
                 if reuse {
                     let s = self.stream.as_mut().unwrap();

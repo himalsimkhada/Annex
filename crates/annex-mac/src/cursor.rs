@@ -74,8 +74,11 @@ fn run(sink: CursorSink, stop: Arc<AtomicBool>, targets: Arc<Mutex<HashMap<u8, T
             && let Some(shape) = current_shape()
             && shape.shape_id != shape_id
         {
-            shape_id = shape.shape_id;
-            sink.shape(shape);
+            let id = shape.shape_id;
+            // Only counted as sent once the engine took it.
+            if sink.shape(shape) {
+                shape_id = id;
+            }
         }
         tick = tick.wrapping_add(1);
         let p = CGEvent::location(CGEvent::new(None).as_deref());

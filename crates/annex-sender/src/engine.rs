@@ -1091,6 +1091,14 @@ impl<B: Backend> Engine<B> {
                 if let Some(s) = self.streams.values().find(|s| s.stream_id == stream_id) {
                     s.live.store(true, Ordering::Release);
                     self.backend.request_idr(stream_id);
+                    // The cursor image and where it is, so the PC draws it
+                    // at once even if nothing moves.
+                    for shape in self.shapes.clone() {
+                        self.send(ControlMsg::CursorShape(shape));
+                    }
+                    if let Some(pos) = self.last_cursor.get(&stream_id).copied() {
+                        self.send_cursor(&pos);
+                    }
                 }
             }
             ControlMsg::IdrRequest { stream_id, .. } => {
@@ -1311,7 +1319,7 @@ impl<B: Backend> Engine<B> {
                             pack_ms: 0.0,
                             send_kbps: 0,
                             encode_ms: 0.0,
-                            cursor_seq: 0,
+                            cursor_seq: cursor_seq_start(),
                             shown: false,
                         },
                     );
@@ -2037,4 +2045,13 @@ fn describe(p: PictureSetting) -> String {
     };
     let fps = if p.fps == AUTO_FPS { "Auto frame rate".to_string() } else { format!("{} fps", p.fps) };
     format!("{res} at {fps} with HiDPI {}", if p.hidpi { "on" } else { "off" })
+}
+
+/// Where a stream's cursor update count starts: the clock in milliseconds.
+/// The PC drops updates numbered at or below the last it saw for that
+/// monitor, and older PC apps keep that count across a Mac restart; a count
+/// that restarted at 0 left the cursor hidden. Ms since the epoch always
+/// starts past an earlier run's count, which grows far slower (~125 a second).
+fn cursor_seq_start() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u32)
 }

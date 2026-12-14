@@ -129,8 +129,10 @@ impl CursorSink {
     }
 
     /// A new cursor image. Send each `shape_id` once; the engine re-sends
-    /// known shapes after a reconnect.
-    pub fn shape(&self, shape: CursorShape) {
-        let _ = self.tx.try_send(CursorEvent::Shape(shape));
+    /// known shapes after a reconnect. False if the engine's queue was full
+    /// (busy starting streams): try again, or the PC never gets this image
+    /// and draws no cursor until the shape changes.
+    pub fn shape(&self, shape: CursorShape) -> bool {
+        self.tx.try_send(CursorEvent::Shape(shape)).is_ok()
     }
 }
