@@ -57,5 +57,14 @@ strip = "symbols"
 [profile.release.build-override]
 strip = false
 
+# Quick builds for testing on this Mac (tools/mac/dev-install.sh): no LTO
+# and parallel codegen, so a change rebuilds in seconds, not a minute.
+# Releases keep the release profile.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [profile.dev.package."*"]
 opt-level = 2
