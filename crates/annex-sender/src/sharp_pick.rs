@@ -35,6 +35,11 @@ const HOLD_BETTER: Duration = Duration::from_secs(60);
 const HOLD_PROTECT: Duration = Duration::from_secs(10);
 /// Least time between two switches made for a better picture.
 const MIN_BETWEEN: Duration = Duration::from_secs(180);
+/// Giving Sharp to a still display when none has it takes nothing from
+/// another display and isn't visible: it waits less, and comes back soon
+/// after a video stops.
+const HOLD_UPGRADE: Duration = Duration::from_secs(15);
+const MIN_BETWEEN_UPGRADE: Duration = Duration::from_secs(60);
 /// How long a switch waits for a still moment before going ahead anyway.
 const QUIET_WAIT: Duration = Duration::from_secs(20);
 
@@ -184,10 +189,12 @@ impl SharpPicker {
             .and_then(|id| cands.iter().find(|c| c.id == id))
             .and_then(|c| unfit(c, ctx))
             .is_some_and(Unfit::protective);
+        let upgrade = current.is_none() && want.is_some();
+        let (hold, between) = if upgrade { (HOLD_UPGRADE, MIN_BETWEEN_UPGRADE) } else { (HOLD_BETTER, MIN_BETWEEN) };
         let ready = if protect {
             held >= HOLD_PROTECT
         } else {
-            held >= HOLD_BETTER && self.last_switch.is_none_or(|t| now.duration_since(t) >= MIN_BETWEEN)
+            held >= hold && self.last_switch.is_none_or(|t| now.duration_since(t) >= between)
         };
         if !ready {
             return None;
@@ -195,7 +202,7 @@ impl SharpPicker {
         // Switch when the displays involved are still, so nobody sees the
         // keyframe; protective reasons and long waits go ahead anyway.
         let involved_quiet = cands.iter().filter(|c| Some(c.id) == current || Some(c.id) == want).all(Candidate::quiet);
-        let waited = if protect { HOLD_PROTECT } else { HOLD_BETTER } + QUIET_WAIT;
+        let waited = if protect { HOLD_PROTECT } else { hold } + QUIET_WAIT;
         if !protect && !involved_quiet && held < waited {
             return None;
         }
@@ -286,6 +293,30 @@ mod tests {
         // The ASUS comes on: decided at once, no waiting.
         assert_eq!(p.update(&[asus(), msi()], &ctx, Instant::now()), Some(Some(1)));
         assert_eq!(p.choice(&[asus(), msi()], &ctx), Some(1));
+    }
+
+    #[test]
+    fn sharp_comes_back_soon_after_video() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let ctx = Ctx::default();
+        let mut p = SharpPicker::default();
+        let video = Candidate { motion: 30.0, recent_frames: 60, ..asus() };
+        assert_eq!(p.choice(&[video], &ctx), None);
+        // The video stops: Sharp after 15 s, not a minute.
+        assert_eq!(p.update(&[asus()], &ctx, at(0)), None);
+        assert_eq!(p.update(&[asus()], &ctx, at(14)), None);
+        assert_eq!(p.update(&[asus()], &ctx, at(15)), Some(Some(1)));
+        // Video again: back to Fast after the usual minute.
+        let video = [Candidate { motion: 30.0, recent_frames: 0, ..asus() }];
+        assert_eq!(p.update(&video, &ctx, at(100)), None);
+        assert_eq!(p.update(&video, &ctx, at(160)), None);
+        // (and 3 minutes after the last switch, at 15 s)
+        assert_eq!(p.update(&video, &ctx, at(195)), Some(None));
+        // Still: Sharp again, but not within a minute of the last switch.
+        assert_eq!(p.update(&[asus()], &ctx, at(196)), None);
+        assert_eq!(p.update(&[asus()], &ctx, at(211)), None);
+        assert_eq!(p.update(&[asus()], &ctx, at(255)), Some(Some(1)));
     }
 
     #[test]
