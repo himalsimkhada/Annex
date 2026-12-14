@@ -27,6 +27,9 @@ const LOSS_CLEAN: f64 = 0.001;
 pub const CEILING_MARGIN: f64 = 0.85;
 /// Clean seconds before the ceiling is tested 10 % higher.
 const PROBE_SECS: u32 = 300;
+/// After a back-off, loss reports arrive a second or two late and the
+/// network still drains: these seconds count as the same hiccup.
+const HICCUP_SECS: u32 = 3;
 /// Lag this far above the recent best counts as a filling queue.
 const LAG_RISE_MS: f32 = 20.0;
 const LAG_SECS: u32 = 3;
@@ -49,6 +52,10 @@ pub struct AbrController {
     lag_cooldown: u32,
     /// The last change was for lag, not loss.
     lag_backoff: bool,
+    /// Seconds left in which further loss is the same hiccup.
+    hiccup_secs: u32,
+    /// This stream's share of what the link carries, if it's limited.
+    share_kbps: Option<u32>,
 }
 
 impl AbrController {
@@ -65,6 +72,8 @@ impl AbrController {
             lag_secs: 0,
             lag_cooldown: 0,
             lag_backoff: false,
+            hiccup_secs: 0,
+            share_kbps: None,
         }
     }
 
@@ -135,11 +144,33 @@ impl AbrController {
         self.cap_kbps
     }
 
+    /// Sets this stream's share of the link (`None`: no limit known).
+    /// Above it the bitrate drops at once; below, it climbs toward it as
+    /// usual. Returns the new `(bitrate, fec)` when it dropped.
+    pub fn set_share(&mut self, kbps: Option<u32>) -> Option<(u32, u8)> {
+        self.share_kbps = kbps.map(|k| k.max(MIN_KBPS));
+        let top = self.top();
+        (self.bitrate_kbps > top).then(|| {
+            self.bitrate_kbps = top;
+            (self.bitrate_kbps, self.fec_percent)
+        })
+    }
+
+    /// Where recovery stops: the cap, the share of the link, and 85 % of
+    /// where loss struck, but never under the minimum.
+    fn top(&self) -> u32 {
+        let mut top = self.cap_kbps.min(self.share_kbps.unwrap_or(u32::MAX));
+        if let Some(c) = self.ceiling_kbps {
+            top = top.min((c as f64 * CEILING_MARGIN) as u32);
+        }
+        top.max(MIN_KBPS.min(self.cap_kbps))
+    }
+
     /// Moves to a new target: the bitrate restarts at `kbps`, which is also
     /// the new cap. FEC and the loss history are kept.
     pub fn retarget(&mut self, kbps: u32) {
         self.cap_kbps = kbps;
-        self.bitrate_kbps = kbps;
+        self.bitrate_kbps = kbps.min(self.top());
         self.clean_secs = 0;
     }
 
@@ -150,12 +181,21 @@ impl AbrController {
     /// Feeds one second of loss. Returns the new `(bitrate, fec)` when they change.
     pub fn on_report(&mut self, loss_ratio: f64) -> Option<(u32, u8)> {
         let before = (self.bitrate_kbps, self.fec_percent);
+        if self.hiccup_secs > 0 {
+            self.hiccup_secs -= 1;
+            if loss_ratio > LOSS_BAD {
+                self.clean_secs = 0;
+                self.bad_secs = 0;
+                return None;
+            }
+        }
         if loss_ratio > LOSS_BAD {
             self.clean_secs = 0;
             self.bad_secs += 1;
             self.ceiling_clean_secs = 0;
             if self.bad_secs >= 2 {
                 self.bad_secs = 0;
+                self.hiccup_secs = HICCUP_SECS;
                 self.ceiling_kbps = Some(self.bitrate_kbps);
                 self.bitrate_kbps = ((self.bitrate_kbps as f64 * 0.8) as u32).max(MIN_KBPS);
                 self.fec_percent = (self.fec_percent + 5).min(MAX_ADAPTIVE_FEC);
@@ -171,9 +211,13 @@ impl AbrController {
                 }
                 if self.clean_secs >= 10 {
                     self.clean_secs = 0;
-                    let limit = self.ceiling_kbps.map_or(self.cap_kbps, |c| ((c as f64 * CEILING_MARGIN) as u32).min(self.cap_kbps));
-                    let up = ((self.bitrate_kbps as f64 * 1.1) as u32).min(limit);
-                    self.bitrate_kbps = up.max(self.bitrate_kbps.min(limit));
+                    let limit = self.top();
+                    // Climbs toward the limit, faster when far below it
+                    // (a display that just got a bigger share); never
+                    // lowers the bitrate.
+                    let step = if (self.bitrate_kbps as u64) * 10 < limit as u64 * 7 { 1.25 } else { 1.1 };
+                    let up = ((self.bitrate_kbps as f64 * step) as u32).min(limit);
+                    self.bitrate_kbps = up.max(self.bitrate_kbps);
                     self.fec_percent = self.fec_percent.saturating_sub(2).max(DEFAULT_FEC);
                 }
             } else {
@@ -330,6 +374,54 @@ mod tests {
         assert_eq!(a.bitrate_kbps(), 51_000);
         a.start_below(5_000);
         assert_eq!(a.bitrate_kbps(), MIN_KBPS);
+    }
+
+    #[test]
+    fn one_hiccup_counts_once_and_keeps_the_floor() {
+        let mut a = AbrController::new(30_000, 70_000);
+        a.on_report(0.3);
+        assert_eq!(a.on_report(0.3), Some((24_000, 15)));
+        // Reports of the same hiccup, arriving late: no second back-off.
+        assert_eq!(a.on_report(0.1), None);
+        assert_eq!(a.on_report(0.1), None);
+        assert_eq!(a.bitrate_kbps(), 24_000);
+        // A new one later backs off again; recovery stops at 85 % of 24.
+        a.on_report(0.0);
+        a.on_report(0.2);
+        assert_eq!(a.on_report(0.2), Some((20_000, 20)));
+        for _ in 0..30 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 20_400);
+        // Struck at 20.4: 85 % would be 17.3, but it holds the 20 floor.
+        for _ in 0..4 {
+            a.on_report(0.0);
+        }
+        a.on_report(0.2);
+        assert_eq!(a.on_report(0.2), Some((20_000, 19)));
+        for _ in 0..30 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 20_000);
+    }
+
+    #[test]
+    fn share_caps_and_climbs() {
+        let mut a = AbrController::new(70_000, 70_000);
+        // The link's share for this display: drops at once.
+        assert_eq!(a.set_share(Some(30_000)), Some((30_000, DEFAULT_FEC)));
+        for _ in 0..100 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 30_000);
+        // The other display went still: the share grows, and it climbs to it.
+        assert_eq!(a.set_share(Some(45_000)), None);
+        for _ in 0..50 {
+            a.on_report(0.0);
+        }
+        assert_eq!(a.bitrate_kbps(), 45_000);
+        // Never below the minimum.
+        assert_eq!(a.set_share(Some(5_000)), Some((MIN_KBPS, DEFAULT_FEC)));
     }
 
     #[test]

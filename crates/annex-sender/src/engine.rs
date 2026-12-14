@@ -1567,6 +1567,30 @@ impl<B: Backend> Engine<B> {
         self.sharp_ms.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(10 * 60));
     }
 
+    /// Splits what the link carries between the displays, by how much each
+    /// needs: its pixels (Sharp counts twice) when it's changing, a little
+    /// when it's still. A display over its share drops to it at once; one
+    /// under climbs toward it. With no known limit there is no split.
+    fn share_link(&mut self) {
+        let limit = self.link_limit.kbps(Instant::now());
+        let need = |s: &Stream, motion: &HashMap<u64, VecDeque<u32>>| {
+            let px = s.req.width as f64 * s.req.height as f64 * if s.req.mode == VideoMode::Sharp { 2.0 } else { 1.0 };
+            let busy = motion.get(&s.req.monitor_id).is_some_and(|h| h.iter().rev().take(3).sum::<u32>() >= 6);
+            px * if busy { 1.0 } else { 0.15 }
+        };
+        let total: f64 = self.streams.values().map(|s| need(s, &self.motion)).sum();
+        for s in self.streams.values_mut() {
+            let share = limit
+                .filter(|_| total > 0.0)
+                .map(|k| (k as f64 * annex_core::abr::CEILING_MARGIN * need(s, &self.motion) / total) as u32);
+            if let Some((kbps, fec)) = s.abr.set_share(share) {
+                tracing::info!(stream = s.stream_id, kbps, "bitrate lowered to this display's share of the link");
+                self.backend.set_bitrate(s.stream_id, kbps);
+                self.fec.set(s.stream_id, fec);
+            }
+        }
+    }
+
     /// The displays on Automatic that could run Sharp, and what bears on it.
     fn sharp_candidates(&self) -> (Vec<SharpCandidate>, SharpCtx) {
         let now = Instant::now();
@@ -1979,6 +2003,7 @@ impl<B: Backend> Engine<B> {
         }
         reassign |= self.manage_load();
         self.note_motion(&samples);
+        self.share_link();
         reassign |= self.update_sharp_pick();
         self.check_trials();
         if reassign {
