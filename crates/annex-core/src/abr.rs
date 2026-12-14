@@ -8,7 +8,14 @@
 //! climbs to 85 % of it, not back into it, so a Wi-Fi link that tops out at
 //! 70 Mbit/s doesn't stutter every minute as the bitrate climbs past it again.
 //! After 5 clean minutes the ceiling is raised 10 % to see if the link got better.
+//!
+//! Wi-Fi often queues packets before it drops them: lag climbs while loss
+//! stays at zero. So lag well above this stream's own recent best, for
+//! 3 seconds while it sends a lot, backs off too (without more FEC).
 //! The sender applies changes at the next frame boundary.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::modes::MIN_KBPS;
 
@@ -20,6 +27,11 @@ const LOSS_CLEAN: f64 = 0.001;
 pub const CEILING_MARGIN: f64 = 0.85;
 /// Clean seconds before the ceiling is tested 10 % higher.
 const PROBE_SECS: u32 = 300;
+/// Lag this far above the recent best counts as a filling queue.
+const LAG_RISE_MS: f32 = 20.0;
+const LAG_SECS: u32 = 3;
+/// Seconds of lag history the best is taken from.
+const LAG_WINDOW: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct AbrController {
@@ -31,6 +43,12 @@ pub struct AbrController {
     /// The rate loss struck at, if it has.
     ceiling_kbps: Option<u32>,
     ceiling_clean_secs: u32,
+    lag_hist: VecDeque<f32>,
+    lag_secs: u32,
+    /// Seconds to wait after a lag back-off for the queue to drain.
+    lag_cooldown: u32,
+    /// The last change was for lag, not loss.
+    lag_backoff: bool,
 }
 
 impl AbrController {
@@ -43,7 +61,54 @@ impl AbrController {
             clean_secs: 0,
             ceiling_kbps: None,
             ceiling_clean_secs: 0,
+            lag_hist: VecDeque::new(),
+            lag_secs: 0,
+            lag_cooldown: 0,
+            lag_backoff: false,
         }
+    }
+
+    /// Whether the last change from [`Self::on_report_lag`] was for lag.
+    pub fn backed_off_for_lag(&self) -> bool {
+        self.lag_backoff
+    }
+
+    /// Feeds one second of loss and the stream's lag (capture to screen),
+    /// when it was sending enough for the network to matter. Returns the
+    /// new `(bitrate, fec)` when they change.
+    pub fn on_report_lag(&mut self, loss_ratio: f64, lag_ms: Option<f32>) -> Option<(u32, u8)> {
+        self.lag_backoff = false;
+        if loss_ratio <= LOSS_BAD
+            && let Some(lag) = lag_ms
+        {
+            let best = self.lag_hist.iter().copied().fold(f32::INFINITY, f32::min);
+            if self.lag_cooldown > 0 {
+                self.lag_cooldown -= 1;
+                self.lag_secs = 0;
+            } else if self.lag_hist.len() >= 5 && lag > best + LAG_RISE_MS {
+                self.lag_secs += 1;
+            } else {
+                self.lag_secs = 0;
+            }
+            if self.lag_hist.len() == LAG_WINDOW {
+                self.lag_hist.pop_front();
+            }
+            self.lag_hist.push_back(lag);
+            if self.lag_secs >= LAG_SECS && self.bitrate_kbps > MIN_KBPS {
+                self.lag_secs = 0;
+                self.lag_cooldown = 10;
+                // Don't climb back into it.
+                self.ceiling_kbps = Some(self.bitrate_kbps);
+                self.ceiling_clean_secs = 0;
+                self.clean_secs = 0;
+                self.bitrate_kbps = ((self.bitrate_kbps as f64 * 0.85) as u32).max(MIN_KBPS);
+                self.lag_backoff = true;
+                return Some((self.bitrate_kbps, self.fec_percent));
+            }
+        } else {
+            self.lag_secs = 0;
+        }
+        self.on_report(loss_ratio)
     }
 
     /// Starts no higher than `kbps`, a rate learned to be safe on this link
@@ -120,9 +185,115 @@ impl AbrController {
     }
 }
 
+/// What all streams together carry before the link loses packets.
+///
+/// Wi-Fi varies and loses the odd burst, so one bad moment mustn't set it:
+/// losses right after a stream starts (keyframes, mode switches) are
+/// ignored, it drops at most 25 % at a time and once per 30 s, and it rises
+/// again when the link carries more without loss, or after 2 clean minutes.
+#[derive(Debug, Clone, Default)]
+pub struct LinkLimit {
+    kbps: Option<u32>,
+    set_at: Option<Instant>,
+    lowered_at: Option<Instant>,
+    clean_secs: u32,
+}
+
+/// Losses this soon after a stream starts say nothing about the link.
+pub const SETTLE: Duration = Duration::from_secs(10);
+const LOWER_EVERY: Duration = Duration::from_secs(30);
+const TTL: Duration = Duration::from_secs(30 * 60);
+const RAISE_SECS: u32 = 120;
+
+impl LinkLimit {
+    pub fn kbps(&self, now: Instant) -> Option<u32> {
+        self.kbps.filter(|_| self.set_at.is_some_and(|t| now.duration_since(t) < TTL))
+    }
+
+    /// Loss struck while all streams sent `sending`. `settling`: a stream
+    /// started in the last few seconds. Returns the new limit if it changed.
+    pub fn on_loss(&mut self, sending: u32, settling: bool, now: Instant) -> Option<u32> {
+        self.clean_secs = 0;
+        if settling || sending == 0 || self.lowered_at.is_some_and(|t| now.duration_since(t) < LOWER_EVERY) {
+            return None;
+        }
+        let new = match self.kbps(now) {
+            None => sending,
+            // Loss above the limit says nothing new.
+            Some(k) if sending >= k => return None,
+            Some(k) => sending.max((k as f64 * 0.75) as u32),
+        };
+        self.kbps = Some(new);
+        self.set_at = Some(now);
+        self.lowered_at = Some(now);
+        Some(new)
+    }
+
+    /// One second with no loss while all streams sent `sending`. Returns
+    /// the new limit if it rose.
+    pub fn on_clean(&mut self, sending: u32, now: Instant) -> Option<u32> {
+        let k = self.kbps(now)?;
+        self.clean_secs += 1;
+        let new = if sending > k {
+            // Carried more than we thought, cleanly.
+            sending
+        } else if self.clean_secs >= RAISE_SECS {
+            (k as f64 * 1.1) as u32
+        } else {
+            return None;
+        };
+        self.clean_secs = 0;
+        self.kbps = Some(new);
+        self.set_at = Some(now);
+        Some(new)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_limit_ignores_blips_and_recovers() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut l = LinkLimit::default();
+        assert_eq!(l.on_loss(40_000, true, s(0)), None);
+        assert_eq!(l.on_loss(134_000, false, s(1)), Some(134_000));
+        // Again 2 s later: ignored. 40 s later at 60: down only 25 %.
+        assert_eq!(l.on_loss(99_000, false, s(3)), None);
+        assert_eq!(l.on_loss(60_000, false, s(41)), Some(100_500));
+        assert_eq!(l.on_loss(120_000, false, s(80)), None);
+        // Carries 110 cleanly: that's the limit now.
+        assert_eq!(l.on_clean(110_000, s(81)), Some(110_000));
+        for n in 0..119 {
+            assert_eq!(l.on_clean(50_000, s(82 + n)), None);
+        }
+        assert_eq!(l.on_clean(50_000, s(201)), Some(121_000));
+        assert_eq!(l.kbps(s(201 + 1800)), None);
+    }
+
+    #[test]
+    fn backs_off_when_lag_climbs() {
+        let mut a = AbrController::new(100_000, 100_000);
+        for _ in 0..10 {
+            assert_eq!(a.on_report_lag(0.0, Some(20.0)), None);
+        }
+        assert_eq!(a.on_report_lag(0.0, Some(45.0)), None);
+        assert_eq!(a.on_report_lag(0.0, Some(50.0)), None);
+        assert_eq!(a.on_report_lag(0.0, Some(48.0)), Some((85_000, DEFAULT_FEC)));
+        assert!(a.backed_off_for_lag());
+        assert_eq!(a.ceiling_kbps(), Some(100_000));
+        // A blip, or no lag figure (a still screen), doesn't count.
+        // Still high while the queue drains: waits 10 s before backing off again.
+        for _ in 0..10 {
+            assert_eq!(a.on_report_lag(0.0, Some(48.0)), None);
+        }
+        assert_eq!(a.on_report_lag(0.0, Some(60.0)), None);
+        assert_eq!(a.on_report_lag(0.0, Some(20.0)), None);
+        assert_eq!(a.on_report_lag(0.0, None), None);
+        assert!(!a.backed_off_for_lag());
+    }
 
     #[test]
     fn backs_off_and_recovers() {

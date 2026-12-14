@@ -521,7 +521,7 @@ function renderBitrate(v, p, s) {
   const live = s && s.live;
   setText($('bitrate-now'), live ? `${s.bitrate_mbps.toFixed(0)} Mbps now` : '');
   let help = p.bitrate == null
-    ? 'Annex picks a bitrate for the size and mode, and lowers it when the network loses packets.'
+    ? 'Annex picks a bitrate for the size and mode, and lowers it when the network loses packets or lag starts to climb.'
     : `Starts at ${p.bitrate} Mbps and never goes higher. Annex still lowers it when the network loses packets.`;
   if (v.link_limit_mbps != null) help += ` The link started losing packets at about ${v.link_limit_mbps.toFixed(0)} Mbps for all displays together, so Annex stays below that.`;
   if (live && s.bitrate_mbps < s.bitrate_cap_mbps - 0.5) help += ` Lowered from ${s.bitrate_cap_mbps.toFixed(0)} Mbps by packet loss.`;

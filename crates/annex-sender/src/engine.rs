@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use annex_core::abr::AbrController;
+use annex_core::abr::{AbrController, LinkLimit};
 use annex_core::config::{self, PictureSetting, SenderConfig};
 use annex_core::modes::{AUTO_FPS, EncoderBudget, MAX_KBPS, MIN_KBPS, MonitorDemand, assign_modes, effective_fps, valid_fps_pref};
 use annex_core::resolution::{ResolutionPref, fit_within, stream_size_for};
@@ -61,7 +61,9 @@ const GPU_BUSY_SECS: u32 = 5;
 /// Below this the GPU counts as fine again.
 const GPU_OK_PERCENT: u8 = 85;
 /// A link limit learned this long ago no longer says much.
-const LINK_LIMIT_TTL: Duration = Duration::from_secs(30 * 60);
+/// A stream sending less than this has too little traffic for its lag to
+/// say anything about the network.
+const LAG_MIN_KBPS: u32 = 10_000;
 /// How far back the advisor looks at what overload protection did.
 const ADVICE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
@@ -431,7 +433,9 @@ pub struct Engine<B: Backend> {
     gpu_percent: Option<u8>,
     gpu_busy_secs: u32,
     /// Total send rate when the link last started losing packets.
-    link_limit: Option<(u32, Instant)>,
+    link_limit: LinkLimit,
+    /// When a stream last (re)started: losses just after say nothing about the link.
+    stream_started: Option<Instant>,
     /// Steps overload protection took, per monitor, for the advisor.
     step_log: HashMap<u64, VecDeque<(Instant, Step)>>,
     /// GPU busy percent, last minute.
@@ -514,7 +518,8 @@ impl<B: Backend> Engine<B> {
             power_saving: false,
             gpu_percent: None,
             gpu_busy_secs: 0,
-            link_limit: None,
+            link_limit: LinkLimit::default(),
+            stream_started: None,
             step_log: HashMap::new(),
             gpu_hist: VecDeque::new(),
             dismissed: HashSet::new(),
@@ -599,7 +604,7 @@ impl<B: Backend> Engine<B> {
         st.hot = self.hot;
         st.power_saving = self.power_saving;
         st.gpu_percent = self.gpu_percent;
-        st.link_limit_kbps = self.link_limit.filter(|(_, t)| t.elapsed() < LINK_LIMIT_TTL).map(|(k, _)| k);
+        st.link_limit_kbps = self.link_limit.kbps(Instant::now());
         st.rtt_ms = (!self.rtts.is_empty()).then(|| self.rtts.iter().sum::<u64>() as f32 / self.rtts.len() as f32 / 1000.0);
         st.grace_until = self.grace_until.filter(|_| self.session.is_none() && !self.streams.is_empty());
         st.peer_addr = self.session.as_ref().and_then(|s| s.socket.peer_addr().ok());
@@ -1090,16 +1095,26 @@ impl<B: Backend> Engine<B> {
         // What all streams sent last second: if loss strikes now, that's
         // about what this link carries.
         let sending: u32 = self.streams.values().map(|s| s.send_kbps).sum();
+        let now = Instant::now();
+        let settling = self.stream_started.is_some_and(|t| now.duration_since(t) < annex_core::abr::SETTLE);
+        let mut any_loss = false;
         for r in list {
             let Some(s) = self.streams.values_mut().find(|s| s.stream_id == r.stream_id) else { continue };
             let total = r.packets_received + r.packets_lost;
             if s.live.load(Ordering::Relaxed) && total > 0 {
                 let loss = r.packets_lost as f64 / total as f64;
+                any_loss |= loss > 0.001;
                 let before = s.abr.bitrate_kbps();
-                if let Some((kbps, fec)) = s.abr.on_report(loss) {
-                    if kbps < before && sending > 0 {
-                        tracing::info!(kbps = sending, "the link lost packets at this total send rate");
-                        self.link_limit = Some((sending, Instant::now()));
+                // Lag only says something about the network while this
+                // stream sends a lot; a still screen sends almost nothing.
+                let lag = (s.send_kbps >= LAG_MIN_KBPS && r.e2e_ms > 0.0).then_some(r.e2e_ms);
+                if let Some((kbps, fec)) = s.abr.on_report_lag(loss, lag) {
+                    if s.abr.backed_off_for_lag() {
+                        tracing::info!(stream = s.stream_id, kbps, lag_ms = r.e2e_ms, "lag is climbing: lowering the bitrate");
+                    } else if kbps < before
+                        && let Some(limit) = self.link_limit.on_loss(sending, settling, now)
+                    {
+                        tracing::info!(kbps = limit, sending, "the link lost packets: limit for all displays");
                     }
                     tracing::info!(stream = s.stream_id, kbps, fec, loss, "bitrate adapted");
                     self.backend.set_bitrate(s.stream_id, kbps);
@@ -1108,6 +1123,12 @@ impl<B: Backend> Engine<B> {
             }
             s.shown |= r.frames_presented > 0;
             s.rx = Some(r);
+        }
+        if !any_loss
+            && !settling
+            && let Some(limit) = self.link_limit.on_clean(sending, now)
+        {
+            tracing::info!(kbps = limit, "the link carries more: limit for all displays raised");
         }
     }
 
@@ -1183,8 +1204,9 @@ impl<B: Backend> Engine<B> {
         // A stream (re)starting goes no higher than its share of what the
         // link was seen to carry.
         let link_share = self
-            .link_limit()
-            .map(|(k, _)| (k as f64 * annex_core::abr::CEILING_MARGIN / wanted.len().max(1) as f64) as u32);
+            .link_limit
+            .kbps(Instant::now())
+            .map(|k| (k as f64 * annex_core::abr::CEILING_MARGIN / wanted.len().max(1) as f64) as u32);
         let mut slots_changed = false;
         for (m, p) in wanted.iter().zip(pictures) {
             let Some(a) = assigned.iter().find(|a| a.monitor_id == m.id) else { continue };
@@ -1527,7 +1549,7 @@ impl<B: Backend> Engine<B> {
         let facts = Facts {
             monitors,
             link: self.st.link.clone(),
-            link_limit_kbps: self.link_limit().map(|(k, _)| k),
+            link_limit_kbps: self.link_limit.kbps(Instant::now()),
             gpu_avg: (self.gpu_hist.len() >= 30)
                 .then(|| (self.gpu_hist.iter().map(|g| *g as u32).sum::<u32>() / self.gpu_hist.len() as u32) as u8),
             power_saving: self.power_saving,
@@ -1545,11 +1567,6 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// The link limit, if learned recently.
-    fn link_limit(&self) -> Option<(u32, Instant)> {
-        self.link_limit.filter(|(_, t)| t.elapsed() < LINK_LIMIT_TTL)
-    }
-
     /// The user's bitrate for a monitor, or `auto_kbps` when it has none.
     fn bitrate_for(&self, monitor_id: u64, auto_kbps: u32) -> u32 {
         self.cfg.bitrate_kbps.get(&monitor_id.to_string()).map_or(auto_kbps, |k| (*k).clamp(MIN_KBPS, MAX_KBPS))
@@ -1564,6 +1581,7 @@ impl<B: Backend> Engine<B> {
         let Some(session) = self.session.as_ref().map(|s| s.id) else { return };
         let cap = self.relief.get(&monitor_id).and_then(|r| r.fps_cap());
         let Some(s) = self.streams.get_mut(&monitor_id) else { return };
+        self.stream_started = Some(Instant::now());
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         s.live.store(false, Ordering::Release);
         s.configured = session;
