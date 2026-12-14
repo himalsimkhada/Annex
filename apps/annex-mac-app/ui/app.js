@@ -142,12 +142,17 @@ function updateCalm() {
   const calm = !document.hasFocus() || document.hidden || !!(current && current.power_saving);
   document.documentElement.classList.toggle('calm', calm);
 }
-window.addEventListener('focus', updateCalm);
+// In the background the window redraws its numbers every 5 s, not every
+// second; the history graphs still get every sample.
+let lastRender = 0;
+const backgrounded = () => !document.hasFocus() || document.hidden;
+window.addEventListener('focus', () => { if (current) render(current); });
 window.addEventListener('blur', updateCalm);
 document.addEventListener('visibilitychange', updateCalm);
 
 function render(v) {
   current = v;
+  lastRender = Date.now();
   updateCalm();
   const paired = v.state !== 'not_paired';
   const result = attemptResult(v);
@@ -817,6 +822,10 @@ async function refresh() {
   try {
     const v = await invoke('status');
     record(v);
+    if (backgrounded() && Date.now() - lastRender < 5000) {
+      current = v;
+      return;
+    }
     render(v);
   } catch (e) {
     ui.error = String(e);
