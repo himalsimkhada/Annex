@@ -270,7 +270,36 @@ function select(id) {
   if (current) render(current);
 }
 
+// The advisor's suggestions: applied only through these buttons.
+function renderAdvice(v) {
+  const list = v.state === 'connected' ? v.advice : [];
+  showIf($('advice-card'), list.length > 0);
+  syncList($('advice-list'), list, (a) => a.key, (a) => {
+    const apply = h('button', { class: 'solid small-btn', 'data-r': 'apply' });
+    const dismiss = h('button', { class: 'ghost small-btn', 'data-r': 'dismiss' }, 'Dismiss');
+    apply.addEventListener('click', () => applyAdvice(a.key));
+    dismiss.addEventListener('click', () => act(invoke('dismiss_advice', { key: a.key })));
+    return h('div', { class: 'advice' }, h('b'), h('div', { class: 'advice-actions' }, apply, dismiss), h('p'));
+  }, (el, a) => {
+    setText(el.querySelector('b'), a.title);
+    setText(el.querySelector('p'), a.detail);
+    const apply = el.querySelector('[data-r="apply"]');
+    showIf(apply, !!a.action);
+    if (a.action_label) setText(apply, a.action_label);
+  });
+}
+
+function applyAdvice(key) {
+  const a = current && current.advice.find((x) => x.key === key);
+  if (!a || !a.action || !a.monitor_id) return;
+  const { kind, value } = a.action;
+  const map = { bitrate: ['bitrate', value], mode: ['mode', value], fps: ['fps', value], resolution: ['resolution', value], hidpi: ['hidpi', value] };
+  const [k, val] = map[kind] || [];
+  if (k) act(setMonitor(a.monitor_id, k, val));
+}
+
 function renderDisplays(v) {
+  renderAdvice(v);
   const mons = v.monitors;
   const pc = v.paired_name || 'the PC';
   setText($('pc-label'), v.paired_name || 'Your PC');

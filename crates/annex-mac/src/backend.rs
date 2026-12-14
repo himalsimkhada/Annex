@@ -557,3 +557,21 @@ impl Backend for MacBackend {
         self.machine.clone()
     }
 }
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[test]
+    fn capped_gap_paces_below_the_display_rate() {
+        // No cap: 72 % of the frame interval (12 ms at 60).
+        assert_eq!(capped_gap(60, 60).as_micros(), 12_000);
+        assert_eq!(capped_gap(60, 90), capped_gap(60, 60));
+        // 60 Hz display capped to 30: frames 33.3 ms apart pass, 16.7 ms don't.
+        let g = capped_gap(60, 30);
+        assert!(g > Duration::from_micros(16_700) && g < Duration::from_micros(33_300), "{g:?}");
+        // 90 capped to 60: every 11.1 ms frame waits until 15.8 ms, so ~60 a second.
+        let g = capped_gap(90, 60);
+        assert!(g > Duration::from_micros(11_100) && g < Duration::from_micros(16_700), "{g:?}");
+    }
+}

@@ -106,6 +106,12 @@ h1, h2, p { margin: 0; }
 .small-btn { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 8px; }
 .suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 18px 12px; font-size: 12px; color: var(--text-2); }
 .suggest[hidden], .lowered[hidden] { display: none; }
+.advice-list { display: flex; flex-direction: column; gap: 10px; padding: 0 18px 18px; }
+.advice { display: grid; grid-template-columns: 1fr auto; gap: 6px 14px; align-items: center; padding: 12px 14px;
+  border-radius: 12px; background: var(--well); }
+.advice b { font-size: 13px; font-weight: 600; }
+.advice p { grid-column: 1; margin: 0; font-size: 12px; color: var(--muted); }
+.advice .advice-actions { grid-column: 2; grid-row: 1 / span 2; display: flex; gap: 6px; }
 .stages { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 16px; }
 .stage-row { display: grid; grid-template-columns: 104px 1fr 64px; align-items: center; gap: 12px; font-size: 13px; }
 .stage-row .name { color: var(--muted); }

@@ -276,7 +276,7 @@ function renderNet(c, st) {
   ];
   if (d.mac) {
     rows.push(["Mac pack · encode", `${ms(d.mac.packMs)} · ${ms(d.mac.encodeMs)}`]);
-    rows.push(["Mac sending", `${d.mac.mbps.toFixed(1)} Mbps · FEC ${d.mac.fec} %${d.mac.downgraded ? " · lowered to Fast" : ""}`]);
+    rows.push(["Mac sending", `${d.mac.mbps.toFixed(1)} Mbps · FEC ${d.mac.fec} %${d.mac.downgraded ? " · lowered by the Mac to keep up" : ""}`]);
   }
   const sig = JSON.stringify(rows);
   if (c.netList.dataset.sig === sig) return;

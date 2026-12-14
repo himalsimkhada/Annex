@@ -6,11 +6,13 @@
 //! is virtual displays + ScreenCaptureKit + Metal + VideoToolbox (`annex-mac`);
 //! the test sender plays files.
 
+mod advisor;
 mod engine;
 mod relief;
 mod sink;
 mod transport;
 
+pub use advisor::{Action as AdviceAction, Advice};
 pub use engine::{ConnState, Engine, EngineHandle, EngineOptions, FoundReceiver, PairingState, Status, StreamStatus};
 pub use sink::{CursorSink, EncodedFrame, FrameSink};
 

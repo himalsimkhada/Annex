@@ -68,7 +68,7 @@ function updateCard(card, v, m, waiting) {
   if (waiting) sub = p.enabled ? 'Waiting for the PC' : `Off · ${m.width}×${m.height}`;
   else if (!p.enabled) sub = `Off · ${m.width}×${m.height} · ${m.refresh_hz.toFixed(0)} Hz`;
   else if (!s || !s.live) sub = 'Starting…';
-  else sub = `${s.mode} · ${s.fps_presented.toFixed(0)} fps · ${s.bitrate_mbps.toFixed(0)} Mbps`;
+  else sub = `${p.mode === 'auto' ? 'Auto · ' : ''}${s.mode} · ${s.fps_presented.toFixed(0)} of ${s.fps_now} fps · ${s.bitrate_mbps.toFixed(0)} Mbps${s.lowered.length ? ' · lowered' : ''}`;
   setText(card.querySelector('.m-sub'), sub);
   const main = card.querySelector('.m-main');
   setAttr(main, 'aria-expanded', isOpen ? 'true' : 'false');
@@ -85,8 +85,10 @@ function updateCard(card, v, m, waiting) {
   showIf(more.querySelector('.m-match'), mirror);
   if (mirror) setOptions(more.querySelector('[data-k="match"]'), [['fit', 'Fit'], ['match', 'Match the PC']], p.match ? 'match' : 'fit');
   const warn = more.querySelector('.m-warn');
-  showIf(warn, !!(s && s.warning));
-  setText(warn, s && s.warning ? s.warning : '');
+  // A warning, or what Annex lowered to keep this display running.
+  const note = s && (s.warning || (s.lowered.length ? `Lowered to keep up: ${s.lowered.join('; ')}` : ''));
+  showIf(warn, !!note);
+  setText(warn, note || '');
   setText(more.querySelector('.m-info'), `${m.width}×${m.height} · ${m.refresh_hz.toFixed(0)} Hz${m.primary ? ' · main' : ''}`);
   setText(more.querySelector('.m-stats'), s && s.live
     ? `${s.e2e_ms != null ? `≈ ${s.e2e_ms.toFixed(0)} ms · ` : ''}${s.loss_percent.toFixed(2)}% loss`

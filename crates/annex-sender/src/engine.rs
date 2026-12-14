@@ -29,6 +29,7 @@ use annex_proto::{APP_VERSION, DEFAULT_VIDEO_PORT, MAX_STREAMS, PROTO_VERSION, n
 use crossbeam_channel::{Receiver, Sender, bounded, select, tick, unbounded};
 use serde::Serialize;
 
+use crate::advisor::{Advice, Facts, MonitorFacts, advise};
 use crate::relief::{Ctx as ReliefCtx, LAG_SECS, OVERLOAD_LAG_SECS, Relief, Step};
 use crate::sink::{CursorEvent, CursorSink, FrameSink, SinkShared, StreamMeters};
 use crate::transport::{self, FecTable, SendMeters, Transport, TransportCmd};
@@ -61,6 +62,8 @@ const GPU_BUSY_SECS: u32 = 5;
 const GPU_OK_PERCENT: u8 = 85;
 /// A link limit learned this long ago no longer says much.
 const LINK_LIMIT_TTL: Duration = Duration::from_secs(30 * 60);
+/// How far back the advisor looks at what overload protection did.
+const ADVICE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 pub struct EngineOptions {
     pub config_path: PathBuf,
@@ -184,6 +187,8 @@ pub struct Status {
     /// What the link to the PC carried when it started losing packets
     /// (all streams together), kbit/s. New streams start below it.
     pub link_limit_kbps: Option<u32>,
+    /// Suggested settings, each with a one-click fix. Never applied by Annex.
+    pub advice: Vec<Advice>,
     /// A safety change Annex made on its own (a setting undone, heat), and when.
     pub alert: Option<String>,
     #[serde(skip)]
@@ -224,6 +229,7 @@ impl Default for Status {
             power_saving: false,
             gpu_percent: None,
             link_limit_kbps: None,
+            advice: Vec::new(),
             alert: None,
             alert_at: None,
             link: None,
@@ -246,6 +252,7 @@ enum Cmd {
     SetBitrate { monitor_id: u64, kbps: Option<u32> },
     SetPicture { monitor_id: u64, resolution: Option<ResolutionPref>, hidpi: Option<bool>, fps: Option<u32> },
     RestoreResolution { monitor_id: u64 },
+    DismissAdvice(String),
     Shutdown(Sender<()>),
 }
 
@@ -329,6 +336,11 @@ impl EngineHandle {
     /// Brings back native resolution after overload protection lowered it.
     pub fn restore_resolution(&self, monitor_id: u64) {
         let _ = self.cmd.send(Cmd::RestoreResolution { monitor_id });
+    }
+
+    /// Hides a suggestion until Annex restarts.
+    pub fn dismiss_advice(&self, key: String) {
+        let _ = self.cmd.send(Cmd::DismissAdvice(key));
     }
 
     /// Tells the PC goodbye and unplugs every display. Blocks up to a second.
@@ -420,6 +432,11 @@ pub struct Engine<B: Backend> {
     gpu_busy_secs: u32,
     /// Total send rate when the link last started losing packets.
     link_limit: Option<(u32, Instant)>,
+    /// Steps overload protection took, per monitor, for the advisor.
+    step_log: HashMap<u64, VecDeque<(Instant, Step)>>,
+    /// GPU busy percent, last minute.
+    gpu_hist: VecDeque<u8>,
+    dismissed: HashSet<String>,
     /// Recent ping round trips, µs.
     rtts: VecDeque<u64>,
     /// Seconds since start, for periodic stats in the log.
@@ -498,6 +515,9 @@ impl<B: Backend> Engine<B> {
             gpu_percent: None,
             gpu_busy_secs: 0,
             link_limit: None,
+            step_log: HashMap::new(),
+            gpu_hist: VecDeque::new(),
+            dismissed: HashSet::new(),
             rtts: VecDeque::new(),
             seconds: 0,
             shapes: VecDeque::new(),
@@ -683,6 +703,9 @@ impl<B: Backend> Engine<B> {
                 self.note("Forgot the paired PC");
             }
             Cmd::SetMonitorPrefs { monitor_id, enabled, pinned_mode, source } => {
+                if pinned_mode.is_some() {
+                    self.step_log.remove(&monitor_id);
+                }
                 if pinned_mode.is_some()
                     && let Some(r) = self.relief.get_mut(&monitor_id)
                 {
@@ -733,6 +756,8 @@ impl<B: Backend> Engine<B> {
                     p.fps = f;
                 }
                 if p != before {
+                    // What happened with the old setting says nothing about the new one.
+                    self.step_log.remove(&monitor_id);
                     // A new pick starts from what was picked, not from what
                     // overload protection had lowered.
                     if let Some(r) = self.relief.get_mut(&monitor_id) {
@@ -751,6 +776,10 @@ impl<B: Backend> Engine<B> {
                     self.save_config();
                     self.reconcile();
                 }
+            }
+            Cmd::DismissAdvice(key) => {
+                self.dismissed.insert(key);
+                self.update_advice();
             }
             Cmd::RestoreResolution { monitor_id } => {
                 if self.relief.get_mut(&monitor_id).is_some_and(|r| r.clear_p1080()) {
@@ -1385,6 +1414,12 @@ impl<B: Backend> Engine<B> {
         let now = Instant::now();
         self.gpu_percent = self.backend.gpu_busy_percent();
         let gpu = self.gpu_percent.unwrap_or(0);
+        if let Some(g) = self.gpu_percent {
+            self.gpu_hist.push_back(g);
+            if self.gpu_hist.len() > 60 {
+                self.gpu_hist.pop_front();
+            }
+        }
         self.gpu_busy_secs = if gpu >= GPU_BUSY_PERCENT { self.gpu_busy_secs + 1 } else { 0 };
         let gpu_busy = self.gpu_busy_secs >= GPU_BUSY_SECS;
         // The GPU is shared: lower only the costliest stream for it.
@@ -1437,6 +1472,7 @@ impl<B: Backend> Engine<B> {
                 && let Some(step) = relief.next_step(ctx, overload)
             {
                 relief.take(step, why.clone(), now);
+                self.step_log.entry(id).or_default().push_back((now, step));
                 tracing::warn!(monitor = %name, step = ?step, why = %why, "lowering the picture");
                 match step {
                     Step::AutoFps(f) | Step::Fps(f) => self.backend.set_frame_cap(stream_id, f),
@@ -1458,6 +1494,55 @@ impl<B: Backend> Engine<B> {
             }
         }
         rebuild
+    }
+
+    /// Every few seconds: what the advisor suggests from what was measured.
+    fn update_advice(&mut self) {
+        for log in self.step_log.values_mut() {
+            while log.front().is_some_and(|(t, _)| t.elapsed() > ADVICE_WINDOW) {
+                log.pop_front();
+            }
+        }
+        self.step_log.retain(|_, l| !l.is_empty());
+        let monitors = self
+            .monitors
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| {
+                let pick = self.cfg.picture(m.id);
+                MonitorFacts {
+                    id: m.id,
+                    name: m.name.clone(),
+                    mode_pref: m.pinned_mode,
+                    running: self.streams.get(&m.id).filter(|s| s.live.load(Ordering::Relaxed)).map(|s| s.req.mode),
+                    fps_pref: pick.fps,
+                    resolution: pick.resolution,
+                    native_h: m.native_h,
+                    hidpi: pick.hidpi && matches!(m.source, SourcePref::Extend),
+                    bitrate_pref_kbps: self.cfg.bitrate_kbps.get(&m.id.to_string()).copied(),
+                    recent_steps: self.step_log.get(&m.id).map(|l| l.iter().map(|(_, s)| *s).collect()).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let facts = Facts {
+            monitors,
+            link: self.st.link.clone(),
+            link_limit_kbps: self.link_limit().map(|(k, _)| k),
+            gpu_avg: (self.gpu_hist.len() >= 30)
+                .then(|| (self.gpu_hist.iter().map(|g| *g as u32).sum::<u32>() / self.gpu_hist.len() as u32) as u8),
+            power_saving: self.power_saving,
+        };
+        let advice: Vec<Advice> = if self.session.is_some() {
+            advise(&facts).into_iter().filter(|a| !self.dismissed.contains(&a.key)).collect()
+        } else {
+            Vec::new()
+        };
+        if advice != self.st.advice {
+            for a in advice.iter().filter(|a| !self.st.advice.iter().any(|b| b.key == a.key)) {
+                tracing::info!(key = %a.key, "suggestion: {}", a.title);
+            }
+            self.st.advice = advice;
+        }
     }
 
     /// The link limit, if learned recently.
@@ -1730,7 +1815,9 @@ impl<B: Backend> Engine<B> {
                 bitrate_kbps: (bytes.get(&s.stream_id).copied().unwrap_or(0) * 8 / 1000) as u32,
                 fec_percent: s.abr.fec_percent(),
                 mode: Some(s.req.mode),
-                downgraded: s.downgraded,
+                // The PC shows this as "lowered by the Mac": Auto's budget,
+                // or overload protection.
+                downgraded: s.downgraded || self.relief.get(&s.req.monitor_id).is_some_and(|r| r.steps().next().is_some()),
             });
         }
         // Keep the meters for live streams (the sinks write into them).
@@ -1761,6 +1848,7 @@ impl<B: Backend> Engine<B> {
         if self.seconds.is_multiple_of(5) {
             self.check_heat();
             reassign |= self.check_power();
+            self.update_advice();
         }
         reassign |= self.manage_load();
         self.check_trials();

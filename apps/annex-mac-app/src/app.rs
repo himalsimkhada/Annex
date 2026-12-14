@@ -114,6 +114,17 @@ struct StreamView {
     warning: Option<String>,
 }
 
+/// A suggestion from the advisor, with its one-click fix.
+#[derive(Serialize)]
+struct AdviceView {
+    key: String,
+    monitor_id: Option<String>,
+    title: String,
+    detail: String,
+    action: Option<annex_sender::AdviceAction>,
+    action_label: Option<String>,
+}
+
 #[derive(Serialize)]
 struct View {
     state: &'static str,
@@ -147,6 +158,8 @@ struct View {
     gpu_percent: Option<u8>,
     /// What the link carried when it started losing packets, Mbit/s.
     link_limit_mbps: Option<f32>,
+    /// Suggested settings; applied only when the user clicks.
+    advice: Vec<AdviceView>,
     /// A recent safety change Annex made on its own.
     alert: Option<String>,
     /// "Wi-Fi (en0)", "Ethernet (en7)"… while connected.
@@ -285,6 +298,18 @@ fn status(app: AppHandle, state: State<AppState>) -> View {
         power_saving: s.power_saving,
         gpu_percent: s.gpu_percent,
         link_limit_mbps: s.link_limit_kbps.map(|k| k as f32 / 1000.0),
+        advice: s
+            .advice
+            .iter()
+            .map(|a| AdviceView {
+                key: a.key.clone(),
+                monitor_id: a.monitor_id.map(|id| id.to_string()),
+                title: a.title.clone(),
+                detail: a.detail.clone(),
+                action: a.action,
+                action_label: a.action_label.clone(),
+            })
+            .collect(),
         link: s.link.clone(),
         rtt_ms: s.rtt_ms,
         alert: s.alert.filter(|_| s.alert_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))),
@@ -351,6 +376,12 @@ fn set_picture(
     }
     state.engine.set_picture(id, resolution, hidpi, fps);
     Ok(())
+}
+
+/// Hides a suggestion until Annex restarts.
+#[tauri::command]
+fn dismiss_advice(state: State<AppState>, key: String) {
+    state.engine.dismiss_advice(key);
 }
 
 /// Brings back native resolution after overload protection lowered it.
@@ -616,6 +647,7 @@ pub fn run() {
             set_bitrate,
             set_picture,
             restore_resolution,
+            dismiss_advice,
             set_client_cursor,
             set_autostart,
             request_screen_recording,

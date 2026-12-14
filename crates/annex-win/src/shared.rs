@@ -278,7 +278,7 @@ impl Shared {
                 s.pack_ms,
                 s.bitrate_kbps,
                 s.fec_percent,
-                if s.downgraded { "  (downgraded)" } else { "" }
+                if s.downgraded { "  (lowered by the Mac)" } else { "" }
             ));
         }
         lines.push(format!("capture -> present ~{}", ms(e.e2e_ms)));
